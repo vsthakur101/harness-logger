@@ -1,6 +1,6 @@
 {
   "name": "harness-logger",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "See exactly what your AI coding tools send to the model: full context, headers and responses. A local logger with a live dashboard for GitHub Copilot Chat (VS Code) and Claude Code.",
   "keywords": [
     "copilot",
