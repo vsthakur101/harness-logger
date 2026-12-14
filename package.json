@@ -1,0 +1,42 @@
+{
+  "name": "harness-logger",
+  "version": "0.1.0",
+  "description": "See exactly what your AI coding harness sends to the model. Local request logger with a live dashboard, starting with GitHub Copilot Chat in VS Code.",
+  "type": "module",
+  "bin": {
+    "harness-logger": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "ui",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json && node dist/cli.js start --no-open",
+    "test": "tsc -p tsconfig.json && node --test test/",
+    "prepublishOnly": "npm run build"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "keywords": [
+    "copilot",
+    "github-copilot",
+    "vscode",
+    "llm",
+    "prompt",
+    "logger",
+    "proxy",
+    "context-window",
+    "debugging"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "jsonc-parser": "^3.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

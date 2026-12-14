@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>harness-logger</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%237F77DD'/></svg>" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" aria-hidden="true"></span>
+      <strong>harness-logger</strong>
+      <span id="capture" class="pill pill-live">Capturing</span>
+      <nav class="seg pages" aria-label="Pages">
+        <button id="nav-convs" type="button" class="on">Conversations</button>
+        <button id="nav-usage" type="button">Usage</button>
+      </nav>
+    </div>
+    <div class="controls">
+      <select id="harness" aria-label="Show requests from" hidden>
+        <option value="">All harnesses</option>
+      </select>
+      <input id="search" type="search" placeholder="Search prompts, files, tools" aria-label="Search logged requests" />
+      <label class="toggle" title="Title generation, summaries and other calls Copilot makes in the background">
+        <input id="show-bg" type="checkbox" /> Background calls
+      </label>
+      <button id="pause" type="button">Pause</button>
+      <div class="menu">
+        <button id="export-btn" type="button" aria-haspopup="true">Export</button>
+        <div id="export-menu" class="menu-list" hidden>
+          <a id="export-conv-json" href="#">This conversation (JSON)</a>
+          <a id="export-conv-md" href="#">This conversation (Markdown)</a>
+          <a href="/api/export?format=json">Everything (JSON)</a>
+          <a href="/api/export?format=md">Everything (Markdown)</a>
+        </div>
+      </div>
+      <button id="clear" type="button" class="danger">Clear</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-head"><span>Conversations</span><span id="conv-count" class="muted"></span></div>
+      <ul id="conversations" class="conv-list"></ul>
+    </aside>
+    <main id="main" class="main">
+      <div class="empty" id="empty">
+        <h2 id="empty-title">Waiting for Copilot</h2>
+        <p id="empty-status">Send a message in Copilot Chat in VS Code. Every request it makes to the model shows up here as it happens.</p>
+        <p class="muted">Using Claude Code? Run <code>harness-logger claude</code> in a terminal instead of <code>claude</code>.</p>
+        <p class="muted">Nothing showing up? Run <code>harness-logger doctor</code> in your terminal.</p>
+      </div>
+    </main>
+  </div>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
