@@ -80,6 +80,8 @@ export interface LogRecord {
   parserVersion?: number;
   parseError?: string;
   error?: string;
+  /** Set when this request was a replay of another one, sent from the dashboard. */
+  replayOf?: string;
   /** Possible credentials found in what was sent to the model (masked). */
   secrets?: Array<{ type: string; masked: string; where: string; category?: ContextCategory; fp?: string }>;
 }
@@ -100,6 +102,7 @@ export type LogSummary = Pick<
   secretFps?: string[];
   /** Premium request quota reported by Copilot in this response. */
   quota?: { entitlement: number; used: number; remainingPct: number };
+  replayOf?: string;
   /** Same value for every model call made in answer to one message from you. */
   turn?: string;
   /** Set while the response is still streaming. */

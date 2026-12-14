@@ -1,4 +1,4 @@
-const SECRET_HEADERS = new Set([
+export const SECRET_HEADERS = new Set([
   "authorization",
   "proxy-authorization",
   "cookie",

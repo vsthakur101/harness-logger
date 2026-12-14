@@ -411,3 +411,139 @@ test("usage report adds up tokens per day and per model", async () => {
   const onlyClaude = await (await fetch(`${base}/api/usage?days=7&harness=claude`)).json();
   assert.equal(onlyClaude.totals.requests, 2);
 });
+
+const postJson = (path, body, headers = {}) => fetch(`${base}${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+test("tool catalog and prompt history track versions per harness", async () => {
+  const send = (tools, sys) =>
+    fetch(`${base}/copilot/chat/completions`, {
+      method: "POST",
+      headers: copilotHeaders({ "x-interaction-id": `v-${Math.random()}` }),
+      body: JSON.stringify({ model: "gpt-test", stream: true, tools, messages: [{ role: "system", content: sys }, { role: "user", content: "<userRequest>Version check</userRequest>" }] }),
+    }).then((r) => r.text());
+  const t = (name, description) => ({ type: "function", function: { name, description, parameters: { type: "object" } } });
+  await send([t("read_file", "Read a file"), t("grep_search", "Search")], "Prompt version one.");
+  await send([t("read_file", "Read a file, carefully"), t("grep_search", "Search")], "Prompt version two.");
+  await settle();
+  const cat = await (await fetch(`${base}/api/tools?harness=copilot`)).json();
+  const read = cat.tools.find((x) => x.name === "read_file");
+  assert.ok(read.versions.length >= 2, "a changed definition is a new version");
+  assert.ok(read.called >= 1, "calls are counted from responses");
+  const grep = cat.tools.find((x) => x.name === "grep_search");
+  assert.ok(grep.offered >= 2);
+  const hist = await (await fetch(`${base}/api/prompts?harness=copilot`)).json();
+  const contents = await Promise.all(hist.system.map((v) => fetch(`${base}/api/blobs/${v.hash}`).then((r) => r.json())));
+  assert.ok(contents.some((b) => b.content === "Prompt version one."));
+  assert.ok(contents.some((b) => b.content === "Prompt version two." && b.example));
+  assert.ok(hist.toolsets.some((v) => v.tools.includes("grep_search")));
+});
+
+test("search can be limited to one part of the request", async () => {
+  const hits = (scope) => fetch(`${base}/api/requests?search=${encodeURIComponent("Refactor the auth hook")}&scope=${scope}`).then((r) => r.json());
+  assert.ok((await hits("all")).length >= 1);
+  assert.ok((await hits("user")).length >= 1, "it is the person's message");
+  assert.equal((await hits("system")).length, 0, "it is not in any system prompt");
+  assert.equal((await hits("toolResults")).length, 0);
+});
+
+test("replays a request with the in-memory token and logs it as a replay", async () => {
+  const orig = store.list().find((s) => s.title === "Refactor the auth hook" && s.kind === "chat");
+  const edited = JSON.stringify({ ...JSON.parse(store.get(orig.id).reqBody), model: "gpt-edited" });
+  const before = seenAuth.length;
+  const res = await postJson("/api/replay", { id: orig.id, body: edited });
+  const out = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(out));
+  assert.equal(out.upstreamStatus, 200);
+  assert.ok(seenAuth.slice(before).some((a) => a?.startsWith("Bearer tid=abc")), "the live token reached the API");
+  await settle();
+  const rec = store.get(out.id);
+  assert.equal(rec.replayOf, orig.id);
+  assert.equal(rec.model, "gpt-edited");
+  assert.ok(!JSON.stringify(rec).includes("tid=abc"), "the token is still never stored");
+  assert.equal(rec.reqHeaders["x-harness-logger-replay"], undefined);
+});
+
+test("refuses replays and other changes that don't come from the dashboard", async () => {
+  const orig = store.list().find((s) => s.kind === "chat");
+  const plain = await fetch(`${base}/api/replay`, { method: "POST", headers: { "content-type": "text/plain" }, body: JSON.stringify({ id: orig.id }) });
+  assert.equal(plain.status, 403, "a form-style cross-site POST is refused");
+  const evil = await postJson("/api/replay", { id: orig.id }, { origin: "https://evil.example" });
+  assert.equal(evil.status, 403);
+  const del = await fetch(`${base}/api/requests`, { method: "DELETE", headers: { origin: "https://evil.example" } });
+  assert.equal(del.status, 403);
+  const bad = await postJson("/api/replay", { id: orig.id, body: "{not json" });
+  assert.equal(bad.status, 400);
+});
+
+test("deletes one conversation, and retention removes old requests", async () => {
+  const conv = store.list().find((s) => s.title === "Thanks, now commit").conversation;
+  const n = store.list().filter((s) => s.conversation === conv).length;
+  const res = await fetch(`${base}/api/conversations/${conv}`, { method: "DELETE" });
+  assert.deepEqual(await res.json(), { deleted: n });
+  assert.equal(store.list().filter((s) => s.conversation === conv).length, 0);
+
+  const old = { ...store.get(store.list()[0].id), id: "old-1", ts: Date.now() - 40 * 86400000, conversation: "old-conv" };
+  store.save(old);
+  const out = await (await postJson("/api/storage", { retentionDays: 30 })).json();
+  assert.equal(out.deleted, 1);
+  assert.equal(out.prefs.retentionDays, 30);
+  assert.equal(store.get("old-1"), undefined);
+  const reset = await (await postJson("/api/storage", { retentionDays: 0 })).json();
+  assert.equal(reset.prefs.retentionDays, 0);
+  assert.ok(reset.fileBytes > 0 && reset.requests > 0);
+});
+
+test("advisor finds unused tools, resent output, repeated files and cache misses", async () => {
+  const { parseExchange } = await import("../dist/parsers/index.js");
+  const { advise, requestHints } = await import("../dist/advisor.js");
+  const s = new Store(path.join(tmp, "advisor.sqlite"));
+  const tool = (name, words) => ({ type: "function", function: { name, description: `${name} `.repeat(words), parameters: { type: "object" } } });
+  const tools = [tool("read_file", 20), tool("mcp_github_create_issue", 200), tool("mcp_github_list_prs", 150)];
+  const bigLog = "FAIL test/auth.test.ts expected true got false\n".repeat(150);
+  const fileText = "export function useAuth() { return useContext(AuthContext); }\n".repeat(10);
+  const attach = `<attachments><attachment id="a.ts" filePath="/src/a.ts">${fileText}</attachment></attachments>`;
+  const sys = { role: "system", content: "You are a helpful coding assistant." };
+  const turn1 = [{ role: "user", content: "<userRequest>Fix the tests</userRequest>" }, { role: "assistant", content: null, tool_calls: [{ id: "call_a", type: "function", function: { name: "read_file", arguments: "{}" } }] }, { role: "tool", tool_call_id: "call_a", content: bigLog }, { role: "assistant", content: "Fixed." }];
+  const t0 = Date.now() - 3600_000;
+  const steps = [
+    { msgs: [{ role: "user", content: "<userRequest>Fix the tests</userRequest>" }], call: "read_file", input: 3000, cached: 0, at: 0 },
+    { msgs: turn1.slice(0, 3), input: 4600, cached: 2900, at: 20_000 },
+    { msgs: [...turn1, { role: "user", content: "<userRequest>Now the lint</userRequest>" }], input: 4700, cached: 4500, at: 60_000 },
+    { msgs: [...turn1, { role: "user", content: `${attach}<userRequest>And a.ts</userRequest>` }], input: 5000, cached: 4600, at: 90_000 },
+    { msgs: [...turn1, { role: "user", content: `${attach}<userRequest>And a.ts</userRequest>` }, { role: "assistant", content: "Done." }, { role: "user", content: `${attach}<userRequest>Check a.ts again</userRequest>` }], input: 5300, cached: 4900, at: 120_000 },
+    { msgs: [...turn1, { role: "user", content: "<userRequest>Thanks</userRequest>" }], input: 5400, cached: 0, at: 120_000 + 11 * 60_000 },
+  ];
+  steps.forEach((st, i) => {
+    const reqBody = JSON.stringify({ model: "gpt-test", tools, messages: [sys, ...st.msgs] });
+    const message = st.call ? { role: "assistant", content: null, tool_calls: [{ id: `c${i}`, type: "function", function: { name: st.call, arguments: "{}" } }] } : { role: "assistant", content: "OK" };
+    const resBody = JSON.stringify({ choices: [{ index: 0, message, finish_reason: "stop" }], usage: { prompt_tokens: st.input, completion_tokens: 10, prompt_tokens_details: { cached_tokens: st.cached } } });
+    s.save({ id: `adv-${i}`, ts: t0 + st.at, durationMs: 1000, harness: "copilot", method: "POST", path: "/chat/completions", upstream: "x", status: 200, kind: "chat", conversation: "conv-adv", model: "gpt-test", title: "Fix the tests", reqHeaders: {}, reqBody, resBody, parsed: parseExchange("/chat/completions", reqBody, resBody, "application/json") });
+  });
+
+  const a = advise(s, "copilot", { days: 30, background: [] });
+  const by = Object.fromEntries(a.findings.map((f) => [f.kind, f]));
+  assert.equal(a.requests, 6);
+  assert.deepEqual(by.unusedTools.items.map((x) => x.label).sort(), ["mcp_github_create_issue", "mcp_github_list_prs"]);
+  assert.ok(by.unusedTools.items.every((x) => x.group === "github"));
+  assert.ok(!by.unusedTools.items.some((x) => x.label === "read_file"), "a tool that was called is not flagged");
+  assert.ok(by.unusedTools.fix.some((f) => f.includes("github")), "names the MCP server to switch off");
+  assert.equal(by.resentResults.items[0].label, "read_file");
+  assert.equal(by.resentResults.items[0].count, 4, "carried into 4 later requests");
+  assert.equal(by.duplicateAttachments.items[0].label, "a.ts");
+  const miss = by.cacheBreaks.items.find((x) => x.compare[1] === "adv-5");
+  assert.match(miss.detail, /11 min after the previous request/);
+  assert.equal(miss.group, "Cache expired while idle");
+  assert.ok(a.perRequest > 0 && a.total > 0 && a.uncached >= 5300);
+
+  const hints = requestHints(s.get("adv-4"));
+  assert.deepEqual(hints.map((x) => x.kind).sort(), ["duplicateAttachment", "resentResult"]);
+  assert.deepEqual(requestHints(s.get("adv-0")), []);
+  s.close();
+
+  const ok = await fetch(`${base}/api/advice?harness=copilot&days=7`);
+  assert.equal(ok.status, 200);
+  assert.equal(typeof (await ok.json()).requests, "number");
+  assert.equal((await fetch(`${base}/api/advice?harness=nope`)).status, 400);
+  const one = await (await fetch(`${base}/api/requests/${store.list().find((x) => x.kind === "chat").id}`)).json();
+  assert.ok(Array.isArray(one.hints));
+});

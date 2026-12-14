@@ -43,5 +43,6 @@ export function summarize(r: LogRecord): LogSummary {
     secretFps: r.secrets?.length ? r.secrets.map((s) => s.fp ?? `${s.type}:${s.masked}`) : undefined,
     quota: premiumQuota(r),
     turn: turnOf(r),
+    replayOf: r.replayOf,
   };
 }

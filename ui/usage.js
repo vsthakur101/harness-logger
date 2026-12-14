@@ -154,5 +154,65 @@ export async function renderUsage(root, opts) {
     )
   );
 
-  content.replaceChildren(kpis, h("div", { class: "usage-grid" }, inputCard, outputCard), quotaCard, modelTable);
+  content.replaceChildren(kpis, h("div", { class: "usage-grid" }, inputCard, outputCard), quotaCard, modelTable, storageCard());
+}
+
+const KEEP = [
+  [0, "Forever"],
+  [7, "7 days"],
+  [30, "30 days"],
+  [90, "90 days"],
+  [365, "1 year"],
+];
+const SIZE = [
+  [0, "No limit"],
+  [100, "100 MB"],
+  [500, "500 MB"],
+  [1024, "1 GB"],
+  [5120, "5 GB"],
+];
+const fmtSize = (n) => (n >= 1073741824 ? `${(n / 1073741824).toFixed(1)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+/** Log size and automatic clean-up settings. */
+function storageCard() {
+  const card = h("section", { class: "viz-card" }, h("div", { class: "viz-title" }, "Storage"), h("div", { class: "muted" }, "Loading…"));
+  const draw = (st, note) => {
+    const sel = (label, key, options) => {
+      const current = st.prefs[key];
+      const opts = options.some(([v]) => v === current) ? options : [...options, [current, `${current}`]];
+      return h(
+        "label",
+        { class: "f-row" },
+        h("span", {}, label),
+        h(
+          "select",
+          {
+            onchange: async (e) => {
+              const v = Number(e.target.value);
+              if (v && !confirm(key === "retentionDays" ? `Delete requests older than ${v} days now and from now on?` : `Delete the oldest requests whenever the log grows past ${fmtSize(v * 1048576)}?`)) return draw(st);
+              const res = await fetch("/api/storage", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ [key]: v }) });
+              const next = await res.json();
+              draw(next, next.deleted ? `Deleted ${next.deleted.toLocaleString()} old request${next.deleted === 1 ? "" : "s"}.` : "Saved.");
+            },
+          },
+          opts.map(([v, text]) => h("option", { value: v, selected: v === current }, text))
+        )
+      );
+    };
+    card.replaceChildren(
+      h("div", { class: "viz-head" }, h("div", {}, h("div", { class: "viz-title" }, "Storage"), h("div", { class: "viz-sub muted" }, "Everything is stored on this machine only. Clean-up runs when you change a setting and then every hour."))),
+      h(
+        "div",
+        { class: "storage-row" },
+        h("div", { class: "storage-facts" }, h("div", { class: "kpi-value" }, fmtSize(st.fileBytes)), h("div", { class: "muted" }, `${fmtNum(st.requests)} requests${st.oldest ? ` · oldest ${new Date(st.oldest).toLocaleDateString()}` : ""}`)),
+        h("div", { class: "storage-prefs" }, sel("Keep requests for", "retentionDays", KEEP), sel("Size limit", "maxMB", SIZE))
+      ),
+      ...(note ? [h("div", { class: "muted viz-note" }, note)] : [])
+    );
+  };
+  fetch("/api/storage")
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+    .then((st) => draw(st))
+    .catch(() => card.replaceChildren(h("div", { class: "viz-title" }, "Storage"), h("div", { class: "muted" }, "Restart the logger to see storage settings.")));
+  return card;
 }

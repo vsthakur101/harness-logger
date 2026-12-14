@@ -6,6 +6,9 @@ import { h, CATS, fmtTok, fmtTime, fmtMs, intentLabel } from "./dom.js";
 import { contextGrowth, turnTimeline } from "./charts.js";
 import { renderUsage } from "./usage.js";
 import { rawJsonPanel, rawResponsePanel } from "./rawview.js";
+import { renderCompare, pickRequest } from "./compare.js";
+import { renderTools, renderPrompts } from "./catalog.js";
+import { renderAdvisor } from "./advisor.js";
 
 const state = {
   summaries: [],
@@ -22,7 +25,9 @@ const state = {
   view: "detail", // detail | timeline | growth, for the selected conversation
   harness: "",
   harnesses: [],
-  secretsOnly: false,
+  filters: { model: "", tool: "", failed: false, secrets: false, replays: false, days: 0 },
+  scope: "all",
+  compare: null, // { a, b } request ids while comparing
   live: new Map(), // id -> { text, reasoning, tools } while a response streams
 };
 
@@ -70,7 +75,7 @@ async function loadStatus() {
 }
 
 async function loadList() {
-  const q = state.search ? `?search=${encodeURIComponent(state.search)}` : "";
+  const q = state.search ? `?search=${encodeURIComponent(state.search)}&scope=${state.scope}` : "";
   state.summaries = await api(`/api/requests${q}`);
   renderSidebar();
   if (!state.selectedConv) {
@@ -86,6 +91,17 @@ async function getRecord(id) {
   return state.cache.get(id);
 }
 
+function passesFilters(s) {
+  const f = state.filters;
+  if (f.model && s.model !== f.model) return false;
+  if (f.tool && !(s.toolCalls ?? []).includes(f.tool)) return false;
+  if (f.failed && !(s.error || (s.status && s.status >= 400))) return false;
+  if (f.secrets && !s.secrets) return false;
+  if (f.replays && !s.replayOf) return false;
+  if (f.days && s.ts < Date.now() - f.days * 86400000) return false;
+  return true;
+}
+
 const harnessLabel = (id) => state.harnesses.find((x) => x.id === id)?.label ?? id;
 
 function conversations() {
@@ -93,6 +109,7 @@ function conversations() {
   for (const s of state.summaries) {
     if (!state.showBackground && isBackground(s)) continue;
     if (state.harness && s.harness !== state.harness) continue;
+    if (!passesFilters(s)) continue;
     const key = convKey(s);
     if (!map.has(key)) map.set(key, { key, items: [] });
     map.get(key).items.push(s);
@@ -107,16 +124,15 @@ function conversations() {
     c.secrets = new Set(c.items.flatMap((i) => i.secretFps ?? [])).size || Math.max(0, ...c.items.map((i) => i.secrets ?? 0));
     c.live = c.items.some((i) => i.live);
   }
-  return list.filter((c) => !state.secretsOnly || c.secrets > 0).sort((a, b) => b.last.ts - a.last.ts);
+  return list.sort((a, b) => b.last.ts - a.last.ts);
 }
 
 // ---------- sidebar ----------
 
 function renderSidebar(flashKey) {
   const list = conversations();
-  $("conv-count").replaceChildren(
-    state.secretsOnly ? h("button", { type: "button", class: "chip-btn", title: "Show all conversations", onclick: () => { state.secretsOnly = false; renderSidebar(); renderMain(); } }, "Only with secrets ×") : list.length ? String(list.length) : ""
-  );
+  $("conv-count").textContent = list.length ? String(list.length) : "";
+  renderFilterChips();
   const manyHarnesses = !state.harness && new Set(state.summaries.map((s) => s.harness)).size > 1;
   const ul = $("conversations");
   ul.replaceChildren(
@@ -148,6 +164,85 @@ function renderSidebar(flashKey) {
   if (!list.length) renderEmpty();
 }
 
+// ---------- filters ----------
+
+const DAY_OPTIONS = [
+  [0, "Any time"],
+  [1, "Today"],
+  [7, "Last 7 days"],
+  [30, "Last 30 days"],
+];
+
+function filterLabels() {
+  const f = state.filters;
+  return [
+    f.model && ["model", `Model: ${f.model}`],
+    f.tool && ["tool", `Used: ${f.tool}`],
+    f.failed && ["failed", "Failed calls"],
+    f.secrets && ["secrets", "With secrets"],
+    f.replays && ["replays", "Replays"],
+    f.days && ["days", DAY_OPTIONS.find(([d]) => d === f.days)?.[1]],
+  ].filter(Boolean);
+}
+
+function clearFilter(key) {
+  state.filters[key] = typeof state.filters[key] === "boolean" ? false : key === "days" ? 0 : "";
+  filtersChanged();
+}
+
+function filtersChanged() {
+  state.selectedConv = null;
+  renderSidebar();
+  const first = conversations()[0];
+  if (first) selectConv(first.key);
+  else renderMain();
+  if (!$("filters-panel").hidden) renderFilterPanel();
+}
+
+function renderFilterChips() {
+  const labels = filterLabels();
+  const box = $("filter-chips");
+  box.hidden = !labels.length;
+  $("filters-btn").textContent = labels.length ? `Filters · ${labels.length}` : "Filters";
+  $("filters-btn").classList.toggle("on", labels.length > 0);
+  box.replaceChildren(
+    ...labels.map(([k, label]) => h("button", { type: "button", class: "chip-btn", title: "Remove this filter", onclick: () => clearFilter(k) }, `${label} ×`)),
+    ...(labels.length > 1 ? [h("button", { type: "button", class: "linkish", onclick: () => { state.filters = { model: "", tool: "", failed: false, secrets: false, replays: false, days: 0 }; filtersChanged(); } }, "Clear all")] : [])
+  );
+}
+
+function renderFilterPanel() {
+  const f = state.filters;
+  const pool = state.summaries.filter((s) => s.kind === "chat" && (!state.harness || s.harness === state.harness));
+  const models = [...new Set(pool.map((s) => s.model).filter(Boolean))].sort();
+  const tools = [...new Set(pool.flatMap((s) => s.toolCalls ?? []))].sort();
+  const select = (label, key, options) =>
+    h("label", { class: "f-row" }, h("span", {}, label), h("select", { onchange: (e) => { f[key] = key === "days" ? Number(e.target.value) : e.target.value; filtersChanged(); } }, options.map(([v, text]) => h("option", { value: v, selected: f[key] === v }, text))));
+  const check = (label, key) => h("label", { class: "f-check" }, h("input", { type: "checkbox", checked: f[key], onchange: (e) => { f[key] = e.target.checked; filtersChanged(); } }), ` ${label}`);
+  $("filters-panel").replaceChildren(
+    select("Model", "model", [["", "Any model"], ...models.map((m) => [m, m])]),
+    select("Tool used", "tool", [["", "Any tool"], ...tools.map((t) => [t, t])]),
+    select("When", "days", DAY_OPTIONS),
+    h("div", { class: "f-checks" }, check("Failed calls only", "failed"), check("With possible secrets", "secrets"), check("Replays only", "replays")),
+    h("div", { class: "muted f-note" }, "Filters apply to single model calls: a conversation shows only its calls that match.")
+  );
+}
+
+$("filters-btn").addEventListener("click", () => {
+  const panel = $("filters-panel");
+  panel.hidden = !panel.hidden;
+  $("filters-btn").setAttribute("aria-expanded", String(!panel.hidden));
+  if (!panel.hidden) renderFilterPanel();
+});
+
+$("scope").addEventListener("change", (e) => {
+  state.scope = e.target.value;
+  if (state.search) {
+    state.selectedConv = null;
+    loadList();
+  }
+});
+
 /** Empty state that says whether Copilot is connected, based on the hidden background calls. */
 function renderEmpty() {
   const hidden = state.summaries.filter(isBackground);
@@ -161,9 +256,9 @@ function renderEmpty() {
       h("span", { class: "pill pill-paused" }, "Not routed"),
       " The Chat panel's agent is still talking to GitHub directly. Quit VS Code completely (Cmd+Q) and open it again; it only picks up the logger when it starts."
     );
-  } else if (state.search) {
+  } else if (state.search || filterLabels().length) {
     title.textContent = "No matches";
-    status.replaceChildren("Nothing logged matches your search.");
+    status.replaceChildren(state.search ? "Nothing logged matches your search." : "No model calls match these filters.");
   } else if (hidden.length) {
     title.textContent = "Connected to Copilot";
     status.replaceChildren(
@@ -198,7 +293,34 @@ async function renderMain() {
   const main = $("main");
   liveView = null;
   if (state.page === "usage") {
-    renderUsage(main, { harnesses: state.harnesses, harness: state.harness, onOpenSecrets: () => { state.secretsOnly = true; state.selectedConv = null; showPage("convs"); } });
+    renderUsage(main, { harnesses: state.harnesses, harness: state.harness, onOpenSecrets: () => { state.filters.secrets = true; state.selectedConv = null; showPage("convs"); } });
+    return;
+  }
+  if (state.page === "tools" || state.page === "prompts" || state.page === "advisor") {
+    const harness = state.harness || pageHarness();
+    const opts = { harnesses: state.harnesses, harness, onHarness: (id) => setHarness(id), onOpenRequest: openRequest, onCompare: openCompare };
+    ({ tools: renderTools, prompts: renderPrompts, advisor: renderAdvisor })[state.page](main, opts);
+    return;
+  }
+  if (state.view === "compare" && state.compare) {
+    const [a, b] = await Promise.all([getRecord(state.compare.a).catch(() => null), getRecord(state.compare.b).catch(() => null)]);
+    if (token !== renderToken) return;
+    if (!a || !b) {
+      state.view = "detail";
+      state.compare = null;
+      return renderMain();
+    }
+    main.replaceChildren(
+      renderCompare(a, b, {
+        section,
+        contextBar: renderContextBar,
+        onOpen: (id) => openRequest(id),
+        onSwap: () => { state.compare = { a: state.compare.b, b: state.compare.a }; renderMain(); },
+        onClose: () => { state.view = "detail"; state.compare = null; renderMain(); },
+        onPick: () => chooseCompare(a.id),
+      })
+    );
+    main.scrollTop = 0;
     return;
   }
   const conv = conversations().find((c) => c.key === state.selectedConv);
@@ -223,7 +345,10 @@ async function renderMain() {
       ["growth", "Context growth"],
     ].map(([id, label]) => h("button", { type: "button", role: "tab", class: state.view === id ? "on" : "", onclick: () => { state.view = id; renderMain(); } }, label))
   );
-  const header = (extra) => h("div", { class: "conv-header" }, h("div", { class: "conv-title-row" }, h("h1", {}, conv.title), views), extra);
+  const del = conv.key.startsWith("other:")
+    ? null
+    : h("button", { type: "button", class: "danger small", title: "Delete this conversation from the log", onclick: () => deleteConversation(conv) }, "Delete");
+  const header = (extra) => h("div", { class: "conv-header" }, h("div", { class: "conv-title-row" }, h("h1", {}, conv.title), h("div", { class: "conv-actions" }, views, del)), extra);
 
   if (state.view === "timeline") {
     main.replaceChildren(header(), turnTimeline(conv.items, { onOpen: open, selectedId: state.selectedId, isBackground }));
@@ -342,7 +467,15 @@ function renderRequest(r, prev, idx, total) {
       r.initiator && h("span", { class: "badge" }, `by ${r.initiator}`),
       h("span", { class: r.status >= 400 ? "badge err" : "" }, r.status ?? "no response"),
       h("span", {}, fmtMs(r.durationMs)),
-      r.ttfbMs != null && h("span", { title: "Time to first byte" }, `first byte ${fmtMs(r.ttfbMs)}`)
+      r.ttfbMs != null && h("span", { title: "Time to first byte" }, `first byte ${fmtMs(r.ttfbMs)}`),
+      r.replayOf && h("button", { type: "button", class: "badge linkbadge", title: "Compare with the request this replayed", onclick: () => { state.compare = { a: r.replayOf, b: r.id }; state.view = "compare"; renderMain(); } }, "replay · compare")
+    ),
+    h(
+      "span",
+      { class: "req-actions" },
+      h("button", { type: "button", onclick: () => chooseCompare(r.id) }, "Compare…"),
+      h("button", { type: "button", onclick: () => copyCurl(r) }, "Copy as curl"),
+      r.method === "POST" && h("button", { type: "button", onclick: () => openReplay(r) }, "Replay…")
     )
   );
 
@@ -352,6 +485,17 @@ function renderRequest(r, prev, idx, total) {
   if (r.parseError) notices.push(h("div", { class: "notice" }, `Couldn't fully parse this request (${r.parseError}). The raw views still show everything.`));
   if (r.reqBodyTruncated || r.resBodyTruncated) notices.push(h("div", { class: "notice" }, "Very large body: only the first 25 MB was logged."));
   if (r.secrets?.length) notices.push(renderSecrets(r.secrets));
+  if (r.hints?.length)
+    notices.push(
+      h(
+        "div",
+        { class: "notice hint" },
+        h("strong", {}, "Advisor: "),
+        r.hints.map((x, i) => [i ? " " : "", x.text]),
+        " ",
+        h("button", { type: "button", class: "linkish", onclick: () => showPage("advisor") }, "See all findings")
+      )
+    );
 
   const tabs = [
     ["parsed", "Context"],
@@ -377,7 +521,254 @@ function renderRequest(r, prev, idx, total) {
   else if (state.tab === "response") body.append(rawResponsePanel(r.resBody, { name: `response-${r.id}`, truncated: r.resBodyTruncated, contentType: r.resHeaders?.["content-type"] }));
   else if (state.tab === "headers") body.append(...renderHeaders(r));
 
-  return h("div", {}, head, notices, ex ? renderContextBar(ex) : null, tabBar, body);
+  const matchBar = state.search ? h("div", { class: "match-bar", hidden: true }) : null;
+  if (state.search) queueMicrotask(() => highlightMatches(body, state.search, matchBar));
+  return h("div", {}, head, notices, ex ? renderContextBar(ex) : null, tabBar, matchBar, body);
+}
+
+// ---------- search highlights ----------
+
+/** Wraps every match of `term` in <mark>, opens the folded sections holding them, and adds Next/Previous. */
+function highlightMatches(root, term, bar) {
+  if (!term || !root.isConnected) return;
+  const needle = term.toLowerCase();
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const hits = [];
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const text = node.nodeValue;
+    const lower = text.toLowerCase();
+    let i = lower.indexOf(needle);
+    if (i < 0 || node.parentElement?.closest("button, summary .muted")) continue;
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    while (i >= 0 && hits.length < 2000) {
+      frag.append(text.slice(last, i));
+      const m = h("mark", { class: "hit" }, text.slice(i, i + term.length));
+      hits.push(m);
+      frag.append(m);
+      last = i + term.length;
+      i = lower.indexOf(needle, last);
+    }
+    frag.append(text.slice(last));
+    node.replaceWith(frag);
+  }
+  for (const m of hits) for (let d = m.parentElement?.closest("details"); d; d = d.parentElement?.closest("details")) d.open = true;
+  if (!bar) return;
+  bar.hidden = false;
+  if (!hits.length) {
+    bar.replaceChildren(h("span", { class: "muted" }, `No visible matches for “${term}” in this tab. Try another tab, or open folded parts.`));
+    return;
+  }
+  let cur = -1;
+  const pos = h("span", {});
+  const go = (d) => {
+    hits[cur]?.classList.remove("cur");
+    cur = (cur + d + hits.length) % hits.length;
+    hits[cur].classList.add("cur");
+    hits[cur].scrollIntoView({ block: "center" });
+    pos.textContent = `${cur + 1} of ${hits.length}${hits.length >= 2000 ? "+" : ""}`;
+  };
+  bar.replaceChildren(h("span", {}, `Matches for “${term}”: `), pos, h("button", { type: "button", onclick: () => go(-1) }, "Previous"), h("button", { type: "button", onclick: () => go(1) }, "Next"));
+  pos.textContent = `${hits.length}${hits.length >= 2000 ? "+" : ""} found`;
+}
+
+// ---------- compare, curl, replay, delete ----------
+
+/** Opens two requests side by side, from anywhere in the dashboard. */
+function openCompare(aId, bId) {
+  const s = state.summaries.find((x) => x.id === bId);
+  if (s) {
+    state.selectedConv = convKey(s);
+    state.selectedId = bId;
+  }
+  state.compare = { a: aId, b: bId };
+  state.view = "compare";
+  showPage("convs");
+}
+
+function openRequest(id) {
+  const s = state.summaries.find((x) => x.id === id);
+  if (!s) {
+    toast("That request isn't in the current list (it may be filtered out).");
+    return;
+  }
+  if (!state.showBackground && isBackground(s)) {
+    state.showBackground = true;
+    $("show-bg").checked = true;
+  }
+  state.selectedConv = convKey(s);
+  state.selectedId = id;
+  state.view = "detail";
+  showPage("convs");
+}
+
+function chooseCompare(aId) {
+  const a = state.summaries.find((s) => s.id === aId);
+  const conv = a ? state.summaries.filter((s) => convKey(s) === convKey(a) && s.id !== aId).sort((x, y) => y.ts - x.ts) : [];
+  const others = state.summaries.filter((s) => s.id !== aId && (!a || convKey(s) !== convKey(a)) && s.kind === "chat").sort((x, y) => y.ts - x.ts);
+  const titles = new Map(conversations().map((c) => [c.key, c.title]));
+  pickRequest({
+    title: "Compare with…",
+    groups: [
+      { label: "In this conversation", items: conv.map((s) => ({ ...s, label: `#${state.summaries.filter((x) => convKey(x) === convKey(s) && x.ts <= s.ts).length} ${s.title ?? s.kind}` })) },
+      { label: "Other conversations", items: others.map((s) => ({ ...s, label: titles.get(convKey(s)) ?? s.title ?? s.kind })) },
+    ],
+    onChoose: (bId) => {
+      state.compare = { a: aId, b: bId };
+      state.view = "compare";
+      renderMain();
+    },
+  });
+}
+
+const shq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+
+/** A curl command for a logged request. Credentials become shell variables you fill in. */
+function curlFor(r) {
+  const vars = { copilot: "COPILOT_TOKEN", claude: "ANTHROPIC_API_KEY" };
+  const tokenVar = vars[r.harness] ?? "API_TOKEN";
+  const lines = [`curl -N -X ${r.method} ${shq(r.upstream + r.path)}`];
+  for (const [k, v] of Object.entries(r.reqHeaders ?? {})) {
+    if (["host", "content-length", "accept-encoding", "connection", "transfer-encoding"].includes(k.toLowerCase())) continue;
+    if (v.includes("[redacted]")) {
+      const scheme = /^(\w+) \[redacted\]$/.exec(v)?.[1];
+      lines.push(`-H "${k}: ${scheme ? `${scheme} ` : ""}$${tokenVar}"`);
+    } else lines.push(`-H ${shq(`${k}: ${v}`)}`);
+  }
+  if (!r.reqBody) return lines.join(" \\\n  ");
+  let tag = "BODY";
+  while (r.reqBody.includes(tag)) tag += "_";
+  return `${lines.join(" \\\n  ")} \\\n  --data-binary @- <<'${tag}'\n${r.reqBody}\n${tag}`;
+}
+
+function copyCurl(r) {
+  const cmd = curlFor(r);
+  const envVar = r.harness === "claude" ? "$ANTHROPIC_API_KEY" : r.harness === "copilot" ? "$COPILOT_TOKEN" : "$API_TOKEN";
+  const showIt = () => {
+    // Clipboard blocked (permissions, embedded browser): show the command to copy by hand.
+    const area = h("textarea", { class: "curl-text", readonly: true, spellcheck: "false" });
+    area.value = cmd;
+    const dlg = h(
+      "dialog",
+      { class: "modal" },
+      h("div", { class: "modal-head" }, h("strong", {}, "Copy as curl"), h("button", { type: "button", onclick: () => dlg.close() }, "Close")),
+      h("p", { class: "muted" }, `The browser didn't allow copying, so select it here. Set ${envVar} before running it: tokens are never logged.`),
+      area
+    );
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.append(dlg);
+    dlg.showModal();
+    area.focus();
+    area.select();
+  };
+  if (!navigator.clipboard?.writeText) return showIt();
+  navigator.clipboard.writeText(cmd).then(() => toast(`Copied. Set ${envVar} before running it: tokens are never logged.`), showIt);
+}
+
+async function openReplay(r) {
+  let auth = {};
+  try {
+    auth = (await api("/api/auth"))[r.harness] ?? {};
+  } catch {
+    auth = { unknown: true };
+  }
+  let body = r.reqBody;
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+    body = JSON.stringify(parsed, null, 2);
+  } catch {
+    parsed = undefined;
+  }
+  const dlg = h("dialog", { class: "modal replay" });
+  const label = harnessLabel(r.harness);
+  const model = h("input", { type: "text", value: parsed?.model ?? "", "aria-label": "Model", disabled: !parsed || parsed.model === undefined });
+  const area = h("textarea", { class: "replay-body", spellcheck: "false", "aria-label": "Request body" }, body);
+  const compare = h("input", { type: "checkbox", checked: true });
+  const status = h("div", { class: "replay-status" });
+  const send = h("button", { type: "button", class: "primary", disabled: !auth.available }, "Send");
+  model.addEventListener("change", () => {
+    try {
+      const j = JSON.parse(area.value);
+      j.model = model.value;
+      area.value = JSON.stringify(j, null, 2);
+    } catch {
+      status.replaceChildren(h("span", { class: "err-text" }, "Fix the body's JSON before changing the model here."));
+    }
+  });
+  send.addEventListener("click", async () => {
+    send.disabled = true;
+    status.replaceChildren(h("span", { class: "badge live" }, "sending"), " The answer streams into the log as it arrives…");
+    let out;
+    try {
+      const res = await fetch("/api/replay", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: r.id, body: area.value === body ? undefined : area.value }) });
+      out = await res.json();
+      if (!res.ok) throw new Error(out.error ?? `${res.status}`);
+    } catch (e) {
+      status.replaceChildren(h("span", { class: "err-text" }, e.message));
+      send.disabled = false;
+      return;
+    }
+    dlg.close();
+    if (out.message) toast(out.message);
+    if (!out.id) return;
+    await loadList();
+    if (compare.checked) {
+      state.compare = { a: r.id, b: out.id };
+      state.view = "compare";
+      renderMain();
+    } else openRequest(out.id);
+  });
+  dlg.append(
+    h("div", { class: "modal-head" }, h("strong", {}, "Replay this request"), h("button", { type: "button", onclick: () => dlg.close() }, "Cancel")),
+    h(
+      "p",
+      { class: "replay-note" },
+      `Sends this request again to ${r.upstream}, as ${label} would. It uses your ${label} quota, and the new request and answer are logged like any other.`
+    ),
+    h(
+      "div",
+      { class: auth.available ? "notice" : "notice warn" },
+      auth.available
+        ? `Uses the ${label} token from its latest request (${ago(auth.at)}), kept in memory only. If it has expired, send a message in ${label} and try again.`
+        : `No live ${label} token yet. Send any message in ${label} so the logger sees one, then try again. Tokens are kept in memory only and never saved.`
+    ),
+    h("label", { class: "f-row" }, h("span", {}, "Model"), model),
+    h("details", { class: "inner" }, h("summary", {}, "Edit the request body"), area),
+    h("label", { class: "f-check" }, compare, " Compare with the original when it finishes"),
+    status,
+    h("div", { class: "modal-foot" }, send)
+  );
+  dlg.addEventListener("close", () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
+
+async function deleteConversation(conv) {
+  if (!confirm(`Delete “${conv.title}” (${conv.items.length} request${conv.items.length === 1 ? "" : "s"}) from the log? This can't be undone.`)) return;
+  try {
+    const out = await api(`/api/conversations/${encodeURIComponent(conv.key)}`, { method: "DELETE" });
+    toast(`Deleted ${out.deleted} request${out.deleted === 1 ? "" : "s"}.`);
+  } catch (e) {
+    toast(`Couldn't delete: ${e.message}`);
+  }
+}
+
+function ago(ts) {
+  const sec = Math.round((Date.now() - ts) / 1000);
+  return sec < 60 ? "just now" : sec < 3600 ? `${Math.round(sec / 60)} min ago` : `${Math.round(sec / 3600)} h ago`;
+}
+
+let toastTimer;
+function toast(text) {
+  let el = document.querySelector(".toast");
+  if (!el) el = document.body.appendChild(h("div", { class: "toast", role: "status" }));
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.hidden = true), 5000);
 }
 
 function renderSecrets(list) {
@@ -845,11 +1236,24 @@ $("clear").addEventListener("click", async () => {
   await api("/api/requests", { method: "DELETE" });
 });
 
+const PAGES = ["convs", "usage", "tools", "prompts", "advisor"];
+
+/** Tools and Prompts are per harness: with "All harnesses" picked, use the one with the newest request. */
+function pageHarness() {
+  return state.summaries.find((s) => s.kind === "chat")?.harness ?? state.harnesses[0]?.id ?? "copilot";
+}
+
+function setHarness(id) {
+  state.harness = id;
+  $("harness").value = id;
+  state.selectedConv = null;
+  showPage(state.page);
+}
+
 function showPage(page) {
   state.page = page;
-  document.body.classList.toggle("page-usage", page === "usage");
-  $("nav-convs").classList.toggle("on", page === "convs");
-  $("nav-usage").classList.toggle("on", page === "usage");
+  document.body.classList.toggle("page-full", page !== "convs");
+  for (const p of PAGES) $(`nav-${p}`).classList.toggle("on", p === page);
   if (page === "convs") renderSidebar();
   if (page === "convs" && !state.selectedConv) {
     const first = conversations()[0];
@@ -859,6 +1263,9 @@ function showPage(page) {
 }
 $("nav-convs").addEventListener("click", () => showPage("convs"));
 $("nav-usage").addEventListener("click", () => showPage("usage"));
+$("nav-tools").addEventListener("click", () => showPage("tools"));
+$("nav-prompts").addEventListener("click", () => showPage("prompts"));
+$("nav-advisor").addEventListener("click", () => showPage("advisor"));
 
 $("harness").addEventListener("change", (e) => {
   state.harness = e.target.value;
@@ -963,6 +1370,14 @@ function connectEvents() {
     onSummary(s);
   });
   es.addEventListener("live-delta", (e) => applyLiveDelta(JSON.parse(e.data)));
+  es.addEventListener("reload", async (e) => {
+    const info = JSON.parse(e.data);
+    state.cache.clear();
+    state.selectedConv = null;
+    await loadList();
+    if (state.page !== "convs") renderMain();
+    if (info.reason === "retention" && info.deleted) toast(`Removed ${info.deleted} old request${info.deleted === 1 ? "" : "s"} (storage settings).`);
+  });
   es.addEventListener("status", (e) => setPaused(JSON.parse(e.data).paused));
   es.addEventListener("cleared", () => {
     state.summaries = [];

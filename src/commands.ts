@@ -23,6 +23,7 @@ const HELP = `
 ${c.bold("harness-logger")} ${pkg.version}: see exactly what your AI coding harness sends to the model.
 
 ${c.bold("Usage")}
+  harness-logger               Same as "harness-logger start"
   harness-logger start [--port 4545] [--no-open] [--no-vscode] [--upstream <url>]
   harness-logger stop          Stop the logger and restore VS Code settings
   harness-logger status        Show whether the logger is running and connected
@@ -46,7 +47,9 @@ function openBrowser(url: string) {
   const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
   const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
   try {
-    spawn(cmd, args, { stdio: "ignore", detached: true }).unref();
+    const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+    child.on("error", () => console.log(c.dim(`  Open ${url} in your browser.`)));
+    child.unref();
   } catch {
     /* no browser available; the URL is printed anyway */
   }
@@ -84,7 +87,10 @@ async function start(argv: string[]) {
 
   const prev = readState();
   if (isProcessAlive(prev.pid) && prev.pid !== process.pid) {
-    throw new Error(`Already running (pid ${prev.pid}) at http://${HOST}:${prev.port}. Run "harness-logger stop" first.`);
+    // The pid may belong to another program now (after a crash or restart): only trust a logger that answers.
+    if (prev.port && (await fetchJson(`http://${HOST}:${prev.port}/api/health`, 1000))) {
+      throw new Error(`Already running (pid ${prev.pid}) at http://${HOST}:${prev.port}. Open that in your browser, or run "harness-logger stop" first.`);
+    }
   }
 
   const store = new Store();
@@ -156,7 +162,7 @@ async function start(argv: string[]) {
       }
     } else {
       console.log(c.yellow(`\n  For the Chat panel, start VS Code from a shell with these variables set:`));
-      for (const [k, v] of Object.entries(agentEnv(copilotUrl))) console.log(`    ${process.platform === "win32" ? `set ${k}=${v}` : `export ${k}=${v}`}`);
+      for (const [k, v] of Object.entries(agentEnv(copilotUrl))) console.log(`    ${process.platform === "win32" ? `$env:${k} = "${v}"` : `export ${k}=${v}`}`);
       console.log(`    code`);
     }
     console.log(c.dim(`  Press Ctrl+C to stop; your settings are put back automatically.\n`));
@@ -308,7 +314,12 @@ async function claudeCmd(argv: string[]) {
   const state = readState();
   if (!isProcessAlive(state.pid) || !state.port) throw new Error('The logger isn\'t running. Start it first with "harness-logger start".');
   const url = `http://${HOST}:${state.port}/claude`;
-  const child = spawn("claude", argv, { stdio: "inherit", env: { ...process.env, ANTHROPIC_BASE_URL: url } });
+  const env = { ...process.env, ANTHROPIC_BASE_URL: url };
+  // On Windows an npm-installed "claude" is a .cmd script, which only runs through the shell.
+  const child =
+    process.platform === "win32"
+      ? spawn(["claude", ...argv.map((a) => `"${a.replace(/"/g, '\\"')}"`)].join(" "), { stdio: "inherit", env, shell: true })
+      : spawn("claude", argv, { stdio: "inherit", env });
   await new Promise<void>((resolve) => {
     child.on("error", (e: any) => {
       console.error(e?.code === "ENOENT" ? "Claude Code isn't installed (no \"claude\" command found)." : `Couldn't start Claude Code: ${e.message}`);
@@ -331,7 +342,9 @@ function clear() {
 }
 
 export async function main(argv: string[]) {
-  const [cmd = "help", ...rest] = argv;
+  // No command, or only options ("harness-logger --port 5000"), means start.
+  const startsWithOption = argv[0]?.startsWith("-") && !["-h", "--help", "-v", "--version"].includes(argv[0]);
+  const [cmd = "start", ...rest] = startsWithOption ? ["start", ...argv] : argv;
   switch (cmd) {
     case "start":
       return start(rest);

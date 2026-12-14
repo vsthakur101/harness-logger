@@ -4,7 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Duplex } from "node:stream";
 import type { Adapter } from "./adapters/types.js";
-import { proxyRequest } from "./proxy.js";
+import { proxyRequest, REPLAY_HEADER } from "./proxy.js";
+import { toolCatalog, promptHistory } from "./catalog.js";
+import { advise, requestHints, type Advice } from "./advisor.js";
+import { readPrefs, writePrefs } from "./prefs.js";
+import { SCOPES, type SearchScope } from "./search.js";
 import { Store } from "./store.js";
 import type { LogRecord } from "./types.js";
 import { summarize } from "./summary.js";
@@ -78,7 +82,23 @@ export function createServer(opts: ServerOptions) {
     },
   };
 
+  // Newest credentials per harness, in memory only, so the dashboard can replay a request.
+  const liveAuth = new Map<string, { headers: Record<string, string>; at: number }>();
+  Object.assign(hooks, { onAuth: (harness: string, headers: Record<string, string>) => liveAuth.set(harness, { headers, at: Date.now() }) });
+
+  const applyRetention = () => {
+    const p = readPrefs();
+    if (!p.retentionDays && !p.maxMB) return 0;
+    const n = store.prune({ days: p.retentionDays, maxBytes: p.maxMB * 1024 * 1024 });
+    if (n) broadcast("reload", { reason: "retention", deleted: n });
+    return n;
+  };
+  const retentionTimer = setInterval(applyRetention, 3600_000);
+  retentionTimer.unref();
+
   const backgroundIntents = new Map(adapters.map((a) => [a.id, new Set(a.backgroundIntents)]));
+  // The last advice computed; reading every request again is only needed when the log changed.
+  let adviceCache: { key: string; at: number; value: Advice } | undefined;
   const isBackground = (s: { harness: string; intent?: string }) => !!s.intent && !!backgroundIntents.get(s.harness)?.has(s.intent);
 
   /** Only accept dashboard/API calls addressed to localhost, which blocks DNS-rebinding from web pages. */
@@ -100,8 +120,56 @@ export function createServer(opts: ServerOptions) {
       req.on("error", reject);
     });
 
+  /**
+   * Changes must come from the dashboard itself: a JSON request (which browsers won't send
+   * cross-site without permission) whose Origin, if any, is this server.
+   */
+  const changeOk = (req: IncomingMessage) => {
+    if (req.method === "GET" || req.method === "HEAD") return true;
+    const origin = req.headers.origin;
+    if (origin && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin)) return false;
+    if (req.method === "POST" && !/application\/json/.test(req.headers["content-type"] ?? "")) return false;
+    return true;
+  };
+
+  /** Re-sends a logged request through the proxy, so the new exchange is logged like any other. */
+  const replay = async (id: string, editedBody: string | undefined) => {
+    const r = store.get(id);
+    if (!r) return { status: 404, body: { error: "That request isn't in the log any more." } };
+    const adapter = byId.get(r.harness);
+    if (!adapter) return { status: 400, body: { error: `No adapter for ${r.harness}.` } };
+    const auth = liveAuth.get(r.harness);
+    if (!auth) return { status: 409, body: { error: `No live ${adapter.label} token yet. Send any message in ${adapter.label}, then try again: the logger only keeps its token in memory.` } };
+    const body = editedBody ?? r.reqBody;
+    if (/json/.test(r.reqHeaders["content-type"] ?? "application/json")) {
+      try {
+        JSON.parse(body);
+      } catch (e) {
+        return { status: 400, body: { error: `The edited body isn't valid JSON: ${(e as Error).message}` } };
+      }
+    }
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(r.reqHeaders)) {
+      if (["host", "content-length", "accept-encoding", "connection", "transfer-encoding"].includes(k.toLowerCase()) || v.includes("[redacted]")) continue;
+      headers[k] = v;
+    }
+    Object.assign(headers, auth.headers, { [REPLAY_HEADER]: r.id, "content-length": String(Buffer.byteLength(body)) });
+    const result = await new Promise<{ status: number; id?: string; error?: string }>((resolve) => {
+      const out = http.request({ host: opts.host, port: opts.port, method: r.method, path: `/${r.harness}${r.path}`, headers }, (res) => {
+        res.resume();
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, id: res.headers["x-harness-logger-id"] as string | undefined }));
+      });
+      out.on("error", (e) => resolve({ status: 0, error: e.message }));
+      out.end(body);
+    });
+    if (result.error) return { status: 502, body: { error: result.error } };
+    const hint = result.status === 401 || result.status === 403 ? ` The ${adapter.label} token from ${Math.round((Date.now() - auth.at) / 60000)} min ago may have expired; send a message in ${adapter.label} to refresh it.` : "";
+    return { status: 200, body: { id: result.id, upstreamStatus: result.status, message: result.status >= 400 ? `The API answered ${result.status}.${hint}` : undefined } };
+  };
+
   const handleApi = async (req: IncomingMessage, res: ServerResponse, url: URL) => {
     const p = url.pathname;
+    if (!changeOk(req)) return json(res, 403, { error: "Changes are only accepted from the dashboard." });
     if (p === "/api/health") return json(res, 200, { ok: true, app: "harness-logger" });
     if (p === "/api/status") {
       return json(res, 200, {
@@ -120,7 +188,8 @@ export function createServer(opts: ServerOptions) {
       return json(res, 200, { paused });
     }
     if (p === "/api/requests" && req.method === "GET") {
-      return json(res, 200, store.list({ search: url.searchParams.get("search") ?? undefined }));
+      const scope = (url.searchParams.get("scope") ?? "all") as SearchScope;
+      return json(res, 200, store.list({ search: url.searchParams.get("search") ?? undefined, scope: SCOPES.includes(scope) ? scope : "all" }));
     }
     if (p === "/api/requests" && req.method === "DELETE") {
       store.clear();
@@ -130,7 +199,51 @@ export function createServer(opts: ServerOptions) {
     const m = /^\/api\/requests\/([\w-]+)$/.exec(p);
     if (m && req.method === "GET") {
       const r = store.get(m[1]);
-      return r ? json(res, 200, r) : json(res, 404, { error: "Not found" });
+      return r ? json(res, 200, { ...r, hints: requestHints(r) }) : json(res, 404, { error: "Not found" });
+    }
+    const conv = /^\/api\/conversations\/([\w:-]+)$/.exec(p);
+    if (conv && req.method === "DELETE") {
+      const n = store.deleteConversation(conv[1]);
+      broadcast("reload", { reason: "deleted", deleted: n });
+      return json(res, 200, { deleted: n });
+    }
+    if (p === "/api/replay" && req.method === "POST") {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      if (typeof body.id !== "string") return json(res, 400, { error: "Missing request id." });
+      const out = await replay(body.id, typeof body.body === "string" ? body.body : undefined);
+      return json(res, out.status, out.body);
+    }
+    if (p === "/api/auth") {
+      // Only whether a live token is available, never the token.
+      return json(res, 200, Object.fromEntries(adapters.map((a) => [a.id, liveAuth.has(a.id) ? { available: true, at: liveAuth.get(a.id)!.at } : { available: false }])));
+    }
+    const bg = (h: string) => [...(backgroundIntents.get(h) ?? [])];
+    if (p === "/api/tools") {
+      const h = url.searchParams.get("harness") ?? adapters[0].id;
+      return json(res, 200, toolCatalog(store, h, bg(h)));
+    }
+    if (p === "/api/advice") {
+      const h = url.searchParams.get("harness") ?? adapters[0].id;
+      if (!adapters.some((a) => a.id === h)) return json(res, 400, { error: "Unknown harness." });
+      const days = Math.max(0, Math.min(3650, Number(url.searchParams.get("days") ?? 30) || 0));
+      const k = `${h}:${days}:${store.version()}`;
+      if (adviceCache?.key !== k) adviceCache = { key: k, at: Date.now(), value: advise(store, h, { days, background: bg(h) }) };
+      return json(res, 200, adviceCache.value);
+    }
+    if (p === "/api/prompts") {
+      const h = url.searchParams.get("harness") ?? adapters[0].id;
+      return json(res, 200, promptHistory(store, h, bg(h)));
+    }
+    const blob = /^\/api\/blobs\/([0-9a-f]+)$/.exec(p);
+    if (blob) {
+      const b = store.blob(blob[1]);
+      return b ? json(res, 200, { ...b, example: store.exampleFor(b.hash) }) : json(res, 404, { error: "Not found" });
+    }
+    if (p === "/api/storage" && req.method === "GET") return json(res, 200, { ...store.storage(), prefs: readPrefs() });
+    if (p === "/api/storage" && req.method === "POST") {
+      const prefs = writePrefs(JSON.parse((await readBody(req)) || "{}"));
+      const deleted = applyRetention();
+      return json(res, 200, { ...store.storage(), prefs, deleted });
     }
     if (p === "/api/usage") {
       const days = Number(url.searchParams.get("days") ?? 30);
@@ -211,10 +324,14 @@ export function createServer(opts: ServerOptions) {
     listen: () =>
       new Promise<void>((resolve, reject) => {
         server.once("error", reject);
-        server.listen(opts.port, opts.host, () => resolve());
+        server.listen(opts.port, opts.host, () => {
+          applyRetention();
+          resolve();
+        });
       }),
     close: () =>
       new Promise<void>((resolve) => {
+        clearInterval(retentionTimer);
         for (const c of clients) c.end();
         server.close(() => resolve());
         server.closeAllConnections?.();

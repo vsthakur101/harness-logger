@@ -16,13 +16,28 @@
       <nav class="seg pages" aria-label="Pages">
         <button id="nav-convs" type="button" class="on">Conversations</button>
         <button id="nav-usage" type="button">Usage</button>
+        <button id="nav-tools" type="button">Tools</button>
+        <button id="nav-prompts" type="button">Prompts</button>
+        <button id="nav-advisor" type="button">Advisor</button>
       </nav>
     </div>
     <div class="controls">
       <select id="harness" aria-label="Show requests from" hidden>
         <option value="">All harnesses</option>
       </select>
-      <input id="search" type="search" placeholder="Search prompts, files, tools" aria-label="Search logged requests" />
+      <div class="searchbox">
+        <input id="search" type="search" placeholder="Search prompts, files, tools" aria-label="Search logged requests" />
+        <select id="scope" aria-label="Search in">
+          <option value="all">Everywhere</option>
+          <option value="user">Your messages</option>
+          <option value="attachments">Attached context</option>
+          <option value="toolResults">Tool results</option>
+          <option value="history">Earlier turns</option>
+          <option value="system">System prompt</option>
+          <option value="tools">Tool definitions</option>
+          <option value="response">Responses</option>
+        </select>
+      </div>
       <label class="toggle" title="Title generation, summaries and other calls Copilot makes in the background">
         <input id="show-bg" type="checkbox" /> Background calls
       </label>
@@ -42,7 +57,12 @@
 
   <div class="layout">
     <aside class="sidebar">
-      <div class="sidebar-head"><span>Conversations</span><span id="conv-count" class="muted"></span></div>
+      <div class="sidebar-head">
+        <span>Conversations <span id="conv-count" class="muted"></span></span>
+        <button id="filters-btn" type="button" class="filters-btn" aria-expanded="false" aria-controls="filters-panel">Filters</button>
+      </div>
+      <div id="filters-panel" class="filters-panel" hidden></div>
+      <div id="filter-chips" class="filter-chips" hidden></div>
       <ul id="conversations" class="conv-list"></ul>
     </aside>
     <main id="main" class="main">

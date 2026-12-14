@@ -3,7 +3,10 @@ import https from "node:https";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import type { Adapter } from "./adapters/types.js";
-import { redactHeaders } from "./redact.js";
+import { redactHeaders, SECRET_HEADERS } from "./redact.js";
+
+/** Header the dashboard adds to a replayed request. Stripped before forwarding. */
+export const REPLAY_HEADER = "x-harness-logger-replay";
 import { firstUserText, parseExchange, titleFor } from "./parsers/index.js";
 import type { LogRecord, LogSummary } from "./types.js";
 import { detectFormat } from "./parsers/index.js";
@@ -61,7 +64,7 @@ class Capture {
   }
 }
 
-export const PARSER_VERSION = 5;
+export const PARSER_VERSION = 6;
 
 /** Derives everything we show from the raw request/response. Used live and to re-parse old records. */
 export function analyse(record: LogRecord, adapter: Adapter, contentType = record.resHeaders?.["content-type"]): void {
@@ -116,6 +119,8 @@ export interface ProxyHooks {
   /** A chat response started streaming: a provisional summary of the request. */
   onLiveStart?(s: LogSummary): void;
   onLiveDelta?(id: string, d: LiveDelta): void;
+  /** The newest credentials a harness sent. Kept in memory only, for replays; never written. */
+  onAuth?(harness: string, headers: Record<string, string>): void;
 }
 
 /** Forwards `req` (path already stripped of the /<adapter> prefix) to the real API and logs the exchange. */
@@ -126,10 +131,15 @@ export async function proxyRequest(adapter: Adapter, subPath: string, req: Incom
   const target = new URL(upstreamBase + subPath);
   const reqCap = new Capture();
 
+  const replayOf = req.headers[REPLAY_HEADER] as string | undefined;
+  delete req.headers[REPLAY_HEADER];
   const headers: Record<string, string | string[]> = {};
+  const auth: Record<string, string> = {};
   for (const [k, v] of Object.entries(req.headers)) {
     if (v !== undefined && !HOP_BY_HOP.has(k.toLowerCase())) headers[k] = v;
+    if (v !== undefined && SECRET_HEADERS.has(k.toLowerCase())) auth[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : v;
   }
+  if (!replayOf && Object.keys(auth).length) hooks.onAuth?.(adapter.id, auth);
   headers["host"] = target.host;
   // Ask for an uncompressed response so we can log it while streaming it through unchanged.
   headers["accept-encoding"] = "identity";
@@ -149,6 +159,7 @@ export async function proxyRequest(adapter: Adapter, subPath: string, req: Incom
     reqHeaders: redactHeaders(req.headers),
     reqBody: "",
     resBody: "",
+    replayOf,
   };
 
   let resCap: Capture | undefined;
@@ -182,6 +193,7 @@ export async function proxyRequest(adapter: Adapter, subPath: string, req: Incom
     for (const [k, v] of Object.entries(upRes.headers)) {
       if (v !== undefined && !HOP_BY_HOP.has(k.toLowerCase())) outHeaders[k] = v;
     }
+    if (replayOf) outHeaders["x-harness-logger-id"] = record.id;
     res.writeHead(upRes.statusCode ?? 502, outHeaders);
     res.flushHeaders();
     const cap = (resCap = new Capture());

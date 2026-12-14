@@ -4,12 +4,20 @@ See exactly what your AI coding harness sends to the model: the system prompt, t
 
 Supported harnesses: **GitHub Copilot Chat in VS Code** and **Claude Code**.
 
+Try it with one command (needs Node.js 22.13 or later):
+
 ```bash
-npm install -g harness-logger
-harness-logger start
+npx harness-logger
 ```
 
-Then send a message in Copilot Chat. It shows up at <http://127.0.0.1:4545>.
+Or install it to keep the `harness-logger` command around:
+
+```bash
+npm install -g harness-logger
+harness-logger
+```
+
+It starts the logger, connects VS Code and opens the dashboard at <http://127.0.0.1:4545>. Then send a message in Copilot Chat. On macOS, quit VS Code completely and reopen it once, so the Chat panel's agent picks up the logger too; `start` tells you when that's needed. Press `Ctrl+C` to stop: your VS Code settings are put back.
 
 For Claude Code, leave the logger running and start Claude Code through it in another terminal:
 
@@ -55,6 +63,23 @@ Claude Code reads `ANTHROPIC_BASE_URL`. `harness-logger claude` runs `claude` wi
 - **Usage page**: model calls, tokens sent and received per day, how much was served from cache, time to first token and tokens per second by model, and your Copilot premium-request quota over time. Filter by time range and harness.
 - **Secret scanner**: each request is checked for credentials (API keys, tokens, private keys, passwords in connection strings and `.env`-style files). Conversations that sent one get a warning, and the request lists what was found and where, masked. The values were still sent; the warning tells you what to rotate.
 - **Headers**: a summary of the request (your turn or background, client, editor, repository), your Copilot quota, and every header grouped and explained.
+- **Compare**: pick any two requests, from one conversation or two, and see them side by side: where the tokens went, and line diffs of the system prompt, tool definitions, messages, settings and the answer.
+- **Tools page**: every tool a harness offered the model, what its definition costs in tokens on each call, how often it was offered and actually called, and each version of its definition. Tools that cost tokens but are never called are flagged.
+- **Prompts page**: each distinct system prompt and tool set a harness sent in your turns, when it first and last appeared, and a diff against the previous version.
+- **Filters and scoped search**: filter calls by model, tool used, failures, secrets, replays and date, and search just one part of the request (your messages, attached context, tool results, earlier turns, system prompt, tool definitions or responses). Matches are highlighted, with Next and Previous.
+- **Copy as curl**: any request as a ready-to-run command. The token becomes `$COPILOT_TOKEN` or `$ANTHROPIC_API_KEY` for you to fill in.
+- **Replay**: send a request again, optionally with a different model or an edited body, and compare the new answer with the original. It uses the token from the harness's most recent request, which the logger keeps **in memory only** (never on disk) for this; it always asks first and uses your quota.
+- **Storage**: see how big the log is, delete a single conversation, and set automatic clean-up (keep 7/30/90 days or 1 year, and/or a size limit), on the Usage page.
+- **Advisor**: finds context that costs tokens without helping, and says how to change it in the tool itself. It checks for:
+  - tools that are offered but never (or almost never) called, grouped by MCP server
+  - large tool output that keeps being sent in later messages
+  - files attached again although they're already in the conversation
+  - files attached often but probably never used
+  - big or growing instruction files (`CLAUDE.md`, `copilot-instructions.md`)
+  - conversations near the context limit
+  - prompt-cache misses, and why they happened (idle gap, tools or system prompt changed)
+
+  Each finding shows tokens per request and in total, the requests where it happens, and concrete fixes (for example the tools picker in Copilot Chat, or `claude --disallowedTools`). The request view shows the same notes for a single request. The Advisor only reads your log: it never changes what is sent.
 - Background calls (title generation, summaries, model lists) are hidden by default; tick **Background calls** to see them.
 - Search across everything, filter by harness, pause capture, export a conversation as JSON or Markdown.
 
@@ -64,7 +89,7 @@ Keys: `j`/`k` next/previous request, `J`/`K` next/previous conversation, `/` sea
 
 | Command | What it does |
 | --- | --- |
-| `harness-logger start` | Start the logger, connect VS Code, open the dashboard |
+| `harness-logger` or `harness-logger start` | Start the logger, connect VS Code, open the dashboard |
 | `harness-logger stop` | Stop it and restore VS Code settings |
 | `harness-logger status` | Is it running, how many requests, is VS Code connected |
 | `harness-logger doctor` | Check the setup and say what to fix |
@@ -88,7 +113,9 @@ or delete the `github.copilot.advanced.debug.overrideCapiUrl` line from your VS 
 ## Privacy
 
 - Listens on `127.0.0.1` only; the dashboard refuses requests addressed to any other host name.
-- `Authorization`, cookies and API-key headers are redacted before anything is written.
+- `Authorization`, cookies and API-key headers are redacted before anything is written. For replays, the newest token of each harness is held in memory while the logger runs and is gone when it stops.
+- Changes from the dashboard (replay, delete, settings) are only accepted as JSON requests from the dashboard's own origin, so other web pages can't trigger them.
+- Clean-up settings live in `~/.harness-logger/prefs.json`.
 - Logs live in `~/.harness-logger/logs.sqlite` (override with `HARNESS_LOGGER_HOME`). Nothing is sent anywhere except the request's own destination.
 - Logs contain your prompts and code. `harness-logger clear` deletes them.
 
@@ -100,7 +127,9 @@ or delete the `github.copilot.advanced.debug.overrideCapiUrl` line from your VS 
 
 ## Requirements
 
-Node.js 22.13 or later, and VS Code with GitHub Copilot and/or Claude Code.
+- Node.js 22.13 or later (it uses Node's built-in SQLite, so there's nothing to compile). Check with `node --version`.
+- VS Code with GitHub Copilot, and/or Claude Code.
+- macOS, Windows or Linux. VS Code is connected automatically on all three; on macOS the Chat panel's agent is set up too. On Windows and Linux, `start` prints the few environment variables to set before launching `code` for it.
 
 ## Development
 
@@ -109,6 +138,8 @@ npm install
 npm test        # builds, then runs end-to-end tests against a mock API
 npm run dev     # build and start without opening a browser
 ```
+
+To check the package before publishing, `npm pack` builds a tarball you can try on another machine with `npx ./harness-logger-<version>.tgz`. `npm publish` runs the build and tests first.
 
 Adding a harness means adding an adapter in `src/adapters/` (upstream URL, metadata headers, request kinds). The parsers already handle OpenAI Chat Completions, OpenAI Responses and Anthropic Messages.
 
