@@ -9,6 +9,7 @@ import { rawJsonPanel, rawResponsePanel } from "./rawview.js";
 import { renderCompare, pickRequest } from "./compare.js";
 import { renderTools, renderPrompts } from "./catalog.js";
 import { renderAdvisor } from "./advisor.js";
+import { trimApi } from "./trim.js";
 
 const state = {
   summaries: [],
@@ -298,7 +299,7 @@ async function renderMain() {
   }
   if (state.page === "tools" || state.page === "prompts" || state.page === "advisor") {
     const harness = state.harness || pageHarness();
-    const opts = { harnesses: state.harnesses, harness, onHarness: (id) => setHarness(id), onOpenRequest: openRequest, onCompare: openCompare };
+    const opts = { harnesses: state.harnesses, harness, onHarness: (id) => setHarness(id), onOpenRequest: openRequest, onCompare: openCompare, requestGroups: () => requestGroupsFor(harness) };
     ({ tools: renderTools, prompts: renderPrompts, advisor: renderAdvisor })[state.page](main, opts);
     return;
   }
@@ -314,7 +315,7 @@ async function renderMain() {
       renderCompare(a, b, {
         section,
         contextBar: renderContextBar,
-        onOpen: (id) => openRequest(id),
+        onOpen: (id) => openRequest(id.replace(/~orig$/, "")),
         onSwap: () => { state.compare = { a: state.compare.b, b: state.compare.a }; renderMain(); },
         onClose: () => { state.view = "detail"; state.compare = null; renderMain(); },
         onPick: () => chooseCompare(a.id),
@@ -468,7 +469,9 @@ function renderRequest(r, prev, idx, total) {
       h("span", { class: r.status >= 400 ? "badge err" : "" }, r.status ?? "no response"),
       h("span", {}, fmtMs(r.durationMs)),
       r.ttfbMs != null && h("span", { title: "Time to first byte" }, `first byte ${fmtMs(r.ttfbMs)}`),
-      r.replayOf && h("button", { type: "button", class: "badge linkbadge", title: "Compare with the request this replayed", onclick: () => { state.compare = { a: r.replayOf, b: r.id }; state.view = "compare"; renderMain(); } }, "replay · compare")
+      r.replayOf && h("button", { type: "button", class: "badge linkbadge", title: "Compare with the request this replayed", onclick: () => { state.compare = { a: r.replayOf, b: r.id }; state.view = "compare"; renderMain(); } }, "replay · compare"),
+      r.trim?.saved > 0 && r.origBody && h("button", { type: "button", class: "badge linkbadge trim-badge", title: "Compare what the harness sent with what the model received", onclick: () => openCompare(`${r.id}~orig`, r.id) }, `trimmed −${fmtTok(r.trim.saved)}`),
+      r.trim?.wouldSave > 0 && h("span", { class: "badge", title: r.trim.dry.map((c) => `${c.what} (≈${fmtTok(c.tokens)})`).join("\n") }, `dry run −${fmtTok(r.trim.wouldSave)}`)
     ),
     h(
       "span",
@@ -485,6 +488,17 @@ function renderRequest(r, prev, idx, total) {
   if (r.parseError) notices.push(h("div", { class: "notice" }, `Couldn't fully parse this request (${r.parseError}). The raw views still show everything.`));
   if (r.reqBodyTruncated || r.resBodyTruncated) notices.push(h("div", { class: "notice" }, "Very large body: only the first 25 MB was logged."));
   if (r.secrets?.length) notices.push(renderSecrets(r.secrets));
+  if (r.trim?.applied?.length)
+    notices.push(
+      h(
+        "div",
+        { class: "notice hint" },
+        h("strong", {}, "Trim rules: "),
+        `left out ${trimList(r.trim.applied)} (≈${fmtTok(r.trim.saved)} tokens). The views below show what the model received. `,
+        r.origBody ? h("button", { type: "button", class: "linkish", onclick: () => openCompare(`${r.id}~orig`, r.id) }, "Compare with what the harness sent") : null
+      )
+    );
+  if (r.trim?.dry?.length) notices.push(h("div", { class: "notice" }, h("strong", {}, "Dry run: "), `trim rules would have left out ${trimList(r.trim.dry)} (≈${fmtTok(r.trim.wouldSave)} tokens). Nothing was changed.`));
   if (r.hints?.length)
     notices.push(
       h(
@@ -575,6 +589,41 @@ function highlightMatches(root, term, bar) {
 }
 
 // ---------- compare, curl, replay, delete ----------
+
+/** Your recent chat requests of one harness, for "Test this rule on which request?". */
+function requestGroupsFor(harness) {
+  const items = state.summaries.filter((s) => s.harness === harness && s.kind === "chat" && !isBackground(s) && !s.replayOf).sort((a, b) => b.ts - a.ts);
+  return [{ label: "Your requests, newest first", items }];
+}
+
+// ---------- trim rules switch ----------
+
+function renderTrimSwitch() {
+  const t = state.trim;
+  const btn = $("trim-switch");
+  const any = t?.rules?.some((r) => r.mode !== "off");
+  btn.hidden = !any;
+  if (!any) return;
+  const on = t.enabled && !t.cliDisabled;
+  const live = t.rules.some((r) => r.mode === "on");
+  btn.textContent = t.cliDisabled ? "Trim rules off (--no-trim)" : !on ? "Trim rules off" : live ? "Trim rules on" : "Trim rules: dry run";
+  btn.disabled = !!t.cliDisabled;
+  btn.classList.toggle("trim-on", on);
+  btn.title = on ? "Trim rules are active. Click to switch them all off." : "All trim rules are switched off. Click to switch them back on.";
+}
+async function loadTrim() {
+  state.trim = await api("/api/trim").catch(() => null);
+  renderTrimSwitch();
+}
+$("trim-switch").addEventListener("click", async () => {
+  try {
+    state.trim = { ...state.trim, ...(await trimApi.setEnabled(!state.trim.enabled)) };
+    renderTrimSwitch();
+    if (state.page === "advisor") renderMain();
+  } catch (e) {
+    toast(e.message);
+  }
+});
 
 /** Opens two requests side by side, from anywhere in the dashboard. */
 function openCompare(aId, bId) {
@@ -769,6 +818,11 @@ function toast(text) {
   el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (el.hidden = true), 5000);
+}
+
+function trimList(changes) {
+  const names = [...new Set(changes.map((c) => c.what))];
+  return names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");
 }
 
 function renderSecrets(list) {
@@ -1370,6 +1424,10 @@ function connectEvents() {
     onSummary(s);
   });
   es.addEventListener("live-delta", (e) => applyLiveDelta(JSON.parse(e.data)));
+  es.addEventListener("trim", (e) => {
+    state.trim = { ...state.trim, ...JSON.parse(e.data) };
+    renderTrimSwitch();
+  });
   es.addEventListener("reload", async (e) => {
     const info = JSON.parse(e.data);
     state.cache.clear();
@@ -1392,6 +1450,7 @@ function connectEvents() {
 (async () => {
   await loadStatus();
   await loadList();
+  await loadTrim();
   connectEvents();
   // Keep the "is the Chat panel routed?" hint current while the page is empty.
   setInterval(async () => {

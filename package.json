@@ -25,7 +25,6 @@
   },
   "files": [
     "dist",
-    "ui",
     "README.md",
     "LICENSE"
   ],
@@ -33,17 +32,18 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "clean": "node -e \"for (const d of ['build','dist']) require('node:fs').rmSync(d,{recursive:true,force:true})\"",
     "build": "npm run clean && tsc -p tsconfig.json",
-    "dev": "npm run build && node dist/cli.js start --no-open",
-    "test": "npm run build && node --test test/",
+    "bundle": "node scripts/bundle.mjs",
+    "dev": "npm run build && node build/cli.js start --no-open",
+    "test": "npm run build && npm run bundle && node --test test/",
+    "prepack": "npm run bundle",
     "prepublishOnly": "npm test"
-  },
-  "dependencies": {
-    "jsonc-parser": "^3.3.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "jsonc-parser": "^3.3.1",
     "typescript": "^5.9.0"
   }
 }

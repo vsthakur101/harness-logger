@@ -7,6 +7,8 @@ import type { Adapter } from "./adapters/types.js";
 import { proxyRequest, REPLAY_HEADER } from "./proxy.js";
 import { toolCatalog, promptHistory } from "./catalog.js";
 import { advise, requestHints, type Advice } from "./advisor.js";
+import { cleanRule, trimRequest, trimWithRule, type Decisions, type TrimRule } from "./trim.js";
+import { parseExchange } from "./parsers/index.js";
 import { readPrefs, writePrefs } from "./prefs.js";
 import { SCOPES, type SearchScope } from "./search.js";
 import { Store } from "./store.js";
@@ -17,7 +19,9 @@ import type { LiveDelta } from "./live.js";
 import { toMarkdown } from "./export.js";
 import { runtimeStatus, supported as agentHostSupported, type RuntimeStatus } from "./agenthost.js";
 
-const UI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "ui");
+// The published bundle keeps the dashboard in dist/ui next to the code; the dev build uses ui/ at the project root.
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const UI_DIR = [path.join(HERE, "ui"), path.resolve(HERE, "..", "ui")].find((d) => fs.existsSync(path.join(d, "index.html"))) ?? path.resolve(HERE, "..", "ui");
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -32,6 +36,8 @@ export interface ServerOptions {
   host: string;
   adapters: Adapter[];
   store: Store;
+  /** Turn all trim rules off for this run (start --no-trim). */
+  noTrim?: boolean;
 }
 
 export function createServer(opts: ServerOptions) {
@@ -80,6 +86,37 @@ export function createServer(opts: ServerOptions) {
       pending.set(id, p);
       flushTimer ??= setTimeout(flushLive, 80);
     },
+  };
+
+  // Trim rules live in prefs.json; decisions (which tools a conversation lost) in memory.
+  let prefsCache = readPrefs();
+  const decisions: Decisions = { removed: new Map() };
+  const trimActive = () => prefsCache.trimEnabled && !opts.noTrim;
+  Object.assign(hooks, {
+    trim: {
+      wants: (h: string) => trimActive() && prefsCache.trimRules.some((r) => r.harness === h && r.mode !== "off"),
+      apply: (h: string, path: string, body: string) => (trimActive() ? trimRequest(h, path, body, prefsCache.trimRules, decisions) : undefined),
+    },
+  });
+  const saveRules = (rules: TrimRule[]) => {
+    prefsCache = writePrefs({ trimRules: rules });
+    broadcast("trim", trimState());
+  };
+  const trimState = () => ({ enabled: prefsCache.trimEnabled, cliDisabled: !!opts.noTrim, rules: prefsCache.trimRules });
+  const ruleStats = (h: string) => {
+    const stats: Record<string, { requests: number; saved: number; dryRequests: number; wouldSave: number }> = {};
+    const rules = prefsCache.trimRules.filter((r) => r.harness === h);
+    if (!rules.length) return stats;
+    const since = Math.min(...rules.map((r) => r.createdAt));
+    for (const s of store.summariesSince(since)) {
+      if (s.harness !== h || !s.trim) continue;
+      for (const [id, v] of Object.entries(s.trim.rules)) {
+        const st = (stats[id] ??= { requests: 0, saved: 0, dryRequests: 0, wouldSave: 0 });
+        if (v.saved) (st.requests++, (st.saved += v.saved));
+        if (v.wouldSave) (st.dryRequests++, (st.wouldSave += v.wouldSave));
+      }
+    }
+    return stats;
   };
 
   // Newest credentials per harness, in memory only, so the dashboard can replay a request.
@@ -196,10 +233,29 @@ export function createServer(opts: ServerOptions) {
       broadcast("cleared", {});
       return json(res, 200, { ok: true });
     }
-    const m = /^\/api\/requests\/([\w-]+)$/.exec(p);
+    const m = /^\/api\/requests\/([\w-]+)(~orig)?$/.exec(p);
     if (m && req.method === "GET") {
       const r = store.get(m[1]);
-      return r ? json(res, 200, { ...r, hints: requestHints(r) }) : json(res, 404, { error: "Not found" });
+      if (!r) return json(res, 404, { error: "Not found" });
+      if (!m[2]) return json(res, 200, { ...r, hints: requestHints(r) });
+      if (!r.origBody) return json(res, 404, { error: "This request wasn't changed by a trim rule." });
+      // The request as the harness sent it, before trim rules: for comparing with what the model got.
+      const orig = { ...r, id: `${r.id}~orig`, reqBody: r.origBody, title: `${r.title ?? "Request"} (as sent by the harness)`, trim: undefined, origBody: undefined, hints: [] };
+      try {
+        orig.parsed = parseExchange(r.path, r.origBody, r.resBody, r.resHeaders?.["content-type"]);
+        // The API counted the trimmed request; the original was bigger by about what was left out.
+        const ex = orig.parsed;
+        if (ex?.usage?.input && r.trim?.saved) {
+          const total = Object.values(ex.breakdown).reduce((a, b) => a + b.tokens, 0) || 1;
+          const target = ex.usage.input + r.trim.saved;
+          for (const b of Object.values(ex.breakdown)) b.tokens = Math.round((b.tokens * target) / total);
+          ex.usage = { ...ex.usage, input: target };
+          ex.tokensEstimated = true;
+        }
+      } catch {
+        delete orig.parsed;
+      }
+      return json(res, 200, orig);
     }
     const conv = /^\/api\/conversations\/([\w:-]+)$/.exec(p);
     if (conv && req.method === "DELETE") {
@@ -212,6 +268,52 @@ export function createServer(opts: ServerOptions) {
       if (typeof body.id !== "string") return json(res, 400, { error: "Missing request id." });
       const out = await replay(body.id, typeof body.body === "string" ? body.body : undefined);
       return json(res, out.status, out.body);
+    }
+    if (p === "/api/trim" && req.method === "GET") {
+      const h = url.searchParams.get("harness");
+      return json(res, 200, { ...trimState(), stats: h ? ruleStats(h) : {} });
+    }
+    if (p === "/api/trim/enabled" && req.method === "POST") {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      if (typeof body.enabled !== "boolean") return json(res, 400, { error: "Send {enabled: true|false}." });
+      prefsCache = writePrefs({ trimEnabled: body.enabled });
+      broadcast("trim", trimState());
+      return json(res, 200, trimState());
+    }
+    if (p === "/api/trim/rules" && req.method === "POST") {
+      const rule = cleanRule(JSON.parse((await readBody(req)) || "{}"), adapters.map((a) => a.id));
+      if (typeof rule === "string") return json(res, 400, { error: rule });
+      saveRules([...prefsCache.trimRules, rule]);
+      return json(res, 200, rule);
+    }
+    const tr = /^\/api\/trim\/rules\/(\w+)$/.exec(p);
+    if (tr && (req.method === "PUT" || req.method === "POST")) {
+      const existing = prefsCache.trimRules.find((r) => r.id === tr[1]);
+      if (!existing) return json(res, 404, { error: "No such rule." });
+      const rule = cleanRule(JSON.parse((await readBody(req)) || "{}"), adapters.map((a) => a.id), existing);
+      if (typeof rule === "string") return json(res, 400, { error: rule });
+      // A changed rule starts fresh: earlier conversations' decisions were made under the old one.
+      for (const k of [...decisions.removed.keys()]) if (k.startsWith(`${rule.id}:`)) decisions.removed.delete(k);
+      saveRules(prefsCache.trimRules.map((r) => (r.id === rule.id ? rule : r)));
+      return json(res, 200, rule);
+    }
+    if (tr && req.method === "DELETE") {
+      if (!prefsCache.trimRules.some((r) => r.id === tr[1])) return json(res, 404, { error: "No such rule." });
+      saveRules(prefsCache.trimRules.filter((r) => r.id !== tr[1]));
+      return json(res, 200, { ok: true });
+    }
+    if (p === "/api/trim/test" && req.method === "POST") {
+      // Replays a logged request with one rule applied, so you can compare the answers.
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const rule = prefsCache.trimRules.find((r) => r.id === body.rule);
+      const r = typeof body.id === "string" ? store.get(body.id) : undefined;
+      if (!rule || !r) return json(res, 404, { error: "Rule or request not found." });
+      if (r.harness !== rule.harness) return json(res, 400, { error: "That request is from another harness." });
+      const original = r.origBody ?? r.reqBody;
+      const out = trimWithRule(r.harness, r.path, original, rule);
+      if (!out?.changed) return json(res, 200, { unchanged: true, message: "The rule doesn't change this request, so there's nothing to compare." });
+      const sent = await replay(r.id, out.body);
+      return json(res, sent.status, { ...sent.body, removed: out.info.applied, saved: out.info.saved });
     }
     if (p === "/api/auth") {
       // Only whether a live token is available, never the token.

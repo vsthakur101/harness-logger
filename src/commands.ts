@@ -11,9 +11,14 @@ import { createCopilotAdapter } from "./adapters/copilot.js";
 import { createClaudeAdapter } from "./adapters/claude.js";
 import { COPILOT_CAPI_KEY, connectVSCode, currentOverrides, disconnectVSCode, findSettingsFiles } from "./vscode.js";
 import { toMarkdown } from "./export.js";
+import { readPrefs } from "./prefs.js";
 import { connectAgentHost, disconnectAgentHost, runtimeStatus, supported as agentHostSupported, agentEnv } from "./agenthost.js";
 
-const pkg = createRequire(import.meta.url)("../package.json") as { version: string };
+// The published bundle has the version built in; the dev build reads package.json.
+declare const __HL_VERSION__: string | undefined;
+const pkg = {
+  version: typeof __HL_VERSION__ === "string" ? __HL_VERSION__ : (createRequire(import.meta.url)("../package.json") as { version: string }).version,
+};
 
 const c = process.stdout.isTTY && !process.env.NO_COLOR
   ? { dim: (s: string) => `\x1b[2m${s}\x1b[0m`, bold: (s: string) => `\x1b[1m${s}\x1b[0m`, green: (s: string) => `\x1b[32m${s}\x1b[0m`, yellow: (s: string) => `\x1b[33m${s}\x1b[0m`, red: (s: string) => `\x1b[31m${s}\x1b[0m`, cyan: (s: string) => `\x1b[36m${s}\x1b[0m` }
@@ -39,6 +44,7 @@ ${c.bold("Options for start")}
   --no-vscode        Don't change VS Code settings; print what to set instead
   --upstream <url>   Forward Copilot requests here instead of the auto-detected API
   --claude-upstream <url>  Forward Claude Code requests here (default https://api.anthropic.com)
+  --no-trim          Turn all trim rules off for this run
 
 Logs are stored in ${HOME_DIR}
 `;
@@ -80,6 +86,7 @@ async function start(argv: string[]) {
       "no-vscode": { type: "boolean" },
       upstream: { type: "string" },
       "claude-upstream": { type: "string" },
+      "no-trim": { type: "boolean" },
     },
   });
   const port = Number(values.port ?? process.env.HARNESS_LOGGER_PORT ?? DEFAULT_PORT);
@@ -102,7 +109,7 @@ async function start(argv: string[]) {
   const claude = createClaudeAdapter({ upstream: values["claude-upstream"] });
   const adapters = [copilot, claude];
   const reparsed = reanalyseStore(store, adapters);
-  const app = createServer({ port, host: HOST, adapters, store });
+  const app = createServer({ port, host: HOST, adapters, store, noTrim: !!values["no-trim"] });
   try {
     await app.listen();
   } catch (e: any) {
@@ -133,7 +140,18 @@ async function start(argv: string[]) {
   console.log(`  Dashboard   ${c.cyan(base)}`);
   console.log(`  Copilot     ${c.dim(copilotUrl)}`);
   console.log(`  Claude Code ${c.dim(`run "harness-logger claude", or set ANTHROPIC_BASE_URL=${base}/claude`)}`);
-  console.log(`  Logs        ${c.dim(HOME_DIR)}${reparsed ? c.dim(` (re-read ${reparsed} saved request(s) with the latest parser)`) : ""}\n`);
+  console.log(`  Logs        ${c.dim(HOME_DIR)}${reparsed ? c.dim(` (re-read ${reparsed} saved request(s) with the latest parser)`) : ""}`);
+  {
+    // Say so whenever rules may change requests, so it's never a surprise.
+    const tp = readPrefs();
+    const on = tp.trimRules.filter((r) => r.mode === "on").length;
+    const dry = tp.trimRules.filter((r) => r.mode === "dry").length;
+    if (on || dry) {
+      const what = values["no-trim"] ? "off for this run (--no-trim)" : !tp.trimEnabled ? "switched off" : [on && `${on} on`, dry && `${dry} in dry run`].filter(Boolean).join(", ");
+      console.log(`  Trim rules  ${on && tp.trimEnabled && !values["no-trim"] ? c.yellow(what) : c.dim(what)} ${c.dim("(Advisor page; start with --no-trim to skip them)")}`);
+    }
+  }
+  console.log("");
 
   if (values["no-vscode"]) {
     console.log(`  Add this to your VS Code ${c.bold("user")} settings.json to start capturing:\n`);

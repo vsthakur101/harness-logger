@@ -44,5 +44,13 @@ export function summarize(r: LogRecord): LogSummary {
     quota: premiumQuota(r),
     turn: turnOf(r),
     replayOf: r.replayOf,
+    trim: r.trim ? trimSummary(r.trim) : undefined,
   };
+}
+
+function trimSummary(t: NonNullable<LogRecord["trim"]>): NonNullable<LogSummary["trim"]> {
+  const rules: Record<string, { saved: number; wouldSave: number }> = {};
+  for (const c of t.applied) (rules[c.rule] ??= { saved: 0, wouldSave: 0 }).saved += Math.max(0, c.tokens);
+  for (const c of t.dry) (rules[c.rule] ??= { saved: 0, wouldSave: 0 }).wouldSave += Math.max(0, c.tokens);
+  return { saved: t.saved, wouldSave: t.wouldSave, rules };
 }

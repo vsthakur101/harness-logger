@@ -1,3 +1,5 @@
+import type { TrimInfo } from "./trim.js";
+
 export type ApiFormat = "openai-chat" | "openai-responses" | "anthropic-messages";
 
 /** Where a piece of prompt text came from, for the context-window breakdown. */
@@ -82,6 +84,10 @@ export interface LogRecord {
   error?: string;
   /** Set when this request was a replay of another one, sent from the dashboard. */
   replayOf?: string;
+  /** What trim rules left out (or would have, in dry run). reqBody is what the model received. */
+  trim?: TrimInfo;
+  /** The request as the harness sent it, kept only when a trim rule changed it. */
+  origBody?: string;
   /** Possible credentials found in what was sent to the model (masked). */
   secrets?: Array<{ type: string; masked: string; where: string; category?: ContextCategory; fp?: string }>;
 }
@@ -103,6 +109,8 @@ export type LogSummary = Pick<
   /** Premium request quota reported by Copilot in this response. */
   quota?: { entitlement: number; used: number; remainingPct: number };
   replayOf?: string;
+  /** Tokens trim rules left out, and would have left out in dry run, per rule. */
+  trim?: { saved: number; wouldSave: number; rules: Record<string, { saved: number; wouldSave: number }> };
   /** Same value for every model call made in answer to one message from you. */
   turn?: string;
   /** Set while the response is still streaming. */

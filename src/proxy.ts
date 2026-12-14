@@ -13,6 +13,7 @@ import { detectFormat } from "./parsers/index.js";
 import { scanExchange } from "./secrets.js";
 import { summarize } from "./summary.js";
 import { LiveStream, type LiveDelta } from "./live.js";
+import type { TrimResult } from "./trim.js";
 
 const MAX_CAPTURE = 25 * 1024 * 1024;
 
@@ -121,6 +122,8 @@ export interface ProxyHooks {
   onLiveDelta?(id: string, d: LiveDelta): void;
   /** The newest credentials a harness sent. Kept in memory only, for replays; never written. */
   onAuth?(harness: string, headers: Record<string, string>): void;
+  /** Trim rules: whether any could apply to this harness, and applying them to a body. */
+  trim?: { wants(harness: string): boolean; apply(harness: string, path: string, body: string): TrimResult | undefined };
 }
 
 /** Forwards `req` (path already stripped of the /<adapter> prefix) to the real API and logs the exchange. */
@@ -145,7 +148,14 @@ export async function proxyRequest(adapter: Adapter, subPath: string, req: Incom
   headers["accept-encoding"] = "identity";
 
   const client = target.protocol === "http:" ? http : https;
-  const upstreamReq = client.request(target, { method: req.method, headers });
+  let upstreamReq: http.ClientRequest | undefined;
+  const openUpstream = () => {
+    const r = client.request(target, { method: req.method, headers });
+    r.on("response", onResponse);
+    r.on("error", onUpstreamError);
+    upstreamReq = r;
+    return r;
+  };
 
   const record: LogRecord = {
     id: `${started.toString(36)}-${crypto.randomBytes(4).toString("hex")}`,
@@ -185,7 +195,7 @@ export async function proxyRequest(adapter: Adapter, subPath: string, req: Incom
     }
   };
 
-  upstreamReq.on("response", (upRes) => {
+  const onResponse = (upRes: http.IncomingMessage) => {
     record.status = upRes.statusCode;
     record.ttfbMs = Date.now() - started;
     record.resHeaders = redactHeaders(upRes.headers);
@@ -234,9 +244,9 @@ export async function proxyRequest(adapter: Adapter, subPath: string, req: Incom
     });
     // Fires after "end", or on its own when the stream was cut short; keeps the partial response.
     upRes.on("close", () => finish(cap, resEncoding, resType));
-  });
+  };
 
-  upstreamReq.on("error", (e) => {
+  const onUpstreamError = (e: Error) => {
     if (resCap) return; // the response already started; its own handlers record the outcome
     record.error = record.error ?? `Could not reach ${upstreamBase}: ${e.message}`;
     if (!res.headersSent) {
@@ -246,20 +256,50 @@ export async function proxyRequest(adapter: Adapter, subPath: string, req: Incom
       res.destroy();
     }
     finish(undefined);
-  });
+  };
 
   // If VS Code cancels the request (you hit stop), cancel upstream too and keep what we got.
   res.on("close", () => {
     if (!res.writableFinished) {
       record.error = record.error ?? "Cancelled by the client";
-      upstreamReq.destroy();
+      upstreamReq?.destroy();
     }
   });
 
-  req.on("data", (c: Buffer) => {
-    reqCap.push(c);
-    upstreamReq.write(c);
+  // Trim rules need the whole body before sending. Everything else streams straight through.
+  const mayTrim = !replayOf && record.kind === "chat" && req.method === "POST" && !req.headers["content-encoding"] && !!hooks.trim?.wants(adapter.id);
+  if (!mayTrim) {
+    const up = openUpstream();
+    req.on("data", (c: Buffer) => {
+      reqCap.push(c);
+      up.write(c);
+    });
+    req.on("end", () => up.end());
+    req.on("error", () => up.destroy());
+    return;
+  }
+  const chunks: Buffer[] = [];
+  req.on("data", (c: Buffer) => chunks.push(c));
+  req.on("error", () => res.destroy());
+  req.on("end", () => {
+    const raw = Buffer.concat(chunks);
+    let send = raw;
+    try {
+      const out = hooks.trim!.apply(adapter.id, subPath, raw.toString("utf8"));
+      if (out && (out.info.applied.length || out.info.dry.length)) record.trim = out.info;
+      if (out?.changed) {
+        record.origBody = raw.toString("utf8");
+        send = Buffer.from(out.body, "utf8");
+      }
+    } catch (e) {
+      // Fail open: a trimming problem must never block a request.
+      send = raw;
+      delete record.trim;
+      delete record.origBody;
+      console.error("harness-logger: trim rules skipped for a request:", (e as Error).message);
+    }
+    headers["content-length"] = String(send.length);
+    reqCap.push(send);
+    openUpstream().end(send);
   });
-  req.on("end", () => upstreamReq.end());
-  req.on("error", () => upstreamReq.destroy());
 }

@@ -554,3 +554,46 @@ td.spent { min-width: 170px; }
 .finding-links { white-space: nowrap; text-align: right; }
 .notice.hint { border-left: 3px solid var(--accent); }
 .notice.ok { border-left: 3px solid var(--ok); }
+
+/* ---------- trim rules ---------- */
+.trim-panel { margin-bottom: 14px; }
+.trim-empty { font-size: 13px; }
+.trim-rules { display: grid; gap: 8px; }
+.trim-rule { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; display: grid; gap: 8px; }
+.trim-rule.mode-on { border-color: var(--accent); }
+.trim-rule.mode-off { opacity: 0.75; }
+.trim-rule-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.trim-mode button { font-size: 12.5px; padding: 2px 10px; }
+.trim-rule.mode-on .trim-mode button.on { background: var(--accent); color: var(--panel); }
+.trim-tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; font: 12px var(--mono); background: var(--selected); border-radius: 999px; padding: 2px 4px 2px 9px; }
+.chip-x { border: none; background: none; padding: 0 5px; font-size: 13px; line-height: 1; color: var(--muted); cursor: pointer; }
+.chip-x:hover { color: var(--danger); }
+.trim-settings { font-size: 13px; line-height: 1.8; }
+.trim-num { width: 70px; margin: 0 2px; }
+.trim-rule-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; }
+.trim-actions { display: inline-flex; gap: 6px; }
+.finding-rule { margin: 0 0 10px; font-size: 13px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.small { font-size: 12.5px; }
+#trim-switch { white-space: nowrap; }
+#trim-switch.trim-on { border-color: var(--accent); color: var(--accent); }
+.trim-badge { border-color: var(--accent); color: var(--accent); }
+/* Top bar: shrink the search box first, then shorten labels, and wrap rather than scroll sideways. */
+.topbar { flex-wrap: wrap; row-gap: 8px; }
+.controls { flex: 1 1 0; min-width: 0; flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
+.brand { flex: none; }
+.searchbox { flex: 0 1 330px; min-width: 200px; }
+.searchbox #search { flex: 1 1 auto; width: auto; min-width: 90px; }
+@media (max-width: 1500px) { .toggle-more { display: none; } .searchbox { flex-basis: 280px; } }
+@media (max-width: 1400px) {
+  .controls { gap: 6px; }
+  .searchbox { flex-basis: 230px; min-width: 180px; }
+  .searchbox #scope { max-width: 108px; }
+  #harness { max-width: 112px; }
+}
+/* One line of controls; only the search box gives way. Too narrow even then: the group moves below the tabs. */
+.controls { flex: 1 1 0; min-width: min-content; flex-wrap: nowrap; }
+.controls > * { flex-shrink: 0; }
+.controls > .searchbox { flex-shrink: 1; }
+.searchbox { min-width: 0; }
+.searchbox #search { width: 0; flex: 1 1 auto; min-width: 90px; }

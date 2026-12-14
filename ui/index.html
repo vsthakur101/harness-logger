@@ -26,7 +26,7 @@
         <option value="">All harnesses</option>
       </select>
       <div class="searchbox">
-        <input id="search" type="search" placeholder="Search prompts, files, tools" aria-label="Search logged requests" />
+        <input id="search" type="search" placeholder="Search requests" aria-label="Search logged requests" />
         <select id="scope" aria-label="Search in">
           <option value="all">Everywhere</option>
           <option value="user">Your messages</option>
@@ -39,8 +39,9 @@
         </select>
       </div>
       <label class="toggle" title="Title generation, summaries and other calls Copilot makes in the background">
-        <input id="show-bg" type="checkbox" /> Background calls
+        <input id="show-bg" type="checkbox" /> Background<span class="toggle-more"> calls</span>
       </label>
+      <button id="trim-switch" type="button" hidden></button>
       <button id="pause" type="button">Pause</button>
       <div class="menu">
         <button id="export-btn" type="button" aria-haspopup="true">Export</button>

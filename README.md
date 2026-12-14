@@ -1,10 +1,20 @@
 # harness-logger
 
-See exactly what your AI coding harness sends to the model: the system prompt, tool definitions, attached files, history, tool results and your message, request by request, in a live dashboard on `localhost`.
+See exactly what your AI coding harness sends to the model: the system prompt, tool definitions, attached files, history, tool results and your message, request by request, in a live dashboard on `localhost`. It also shows what wastes tokens and can leave it out for you.
 
 Supported harnesses: **GitHub Copilot Chat in VS Code** and **Claude Code**.
 
-Try it with one command (needs Node.js 22.13 or later):
+- [Quick start](#quick-start)
+- [How it works](#how-it-works): architecture, a request's path, components, storage
+- [Connecting each harness](#connecting-each-harness)
+- [What you see](#what-you-see)
+- [Advisor and trim rules](#advisor-and-trim-rules)
+- [Commands](#commands)
+- [Privacy](#privacy) · [Limits](#limits) · [Requirements](#requirements) · [Development](#development)
+
+## Quick start
+
+Needs Node.js 22.13 or later. Try it with one command:
 
 ```bash
 npx harness-logger
@@ -29,6 +39,115 @@ Arguments are passed through, for example `harness-logger claude --continue`.
 
 ## How it works
 
+harness-logger is a small local HTTP server with two jobs. It is a **pass-through proxy** that your harness talks to instead of the model API, and it serves the **dashboard** that shows what went through. Nothing is installed into VS Code or Claude Code: each harness is pointed at `127.0.0.1` with a setting or an environment variable it already supports.
+
+### Architecture
+
+```
+  Your machine                                                     Internet
+ ┌─────────────────────────────────────────────────────────────┐
+ │                                                             │
+ │  ┌──────────────────┐  overrideCapiUrl                      │
+ │  │ VS Code          │  setting                              │
+ │  │ Copilot Chat     ├────────┐                              │
+ │  └──────────────────┘        │                              │
+ │                              ▼                              │
+ │  ┌──────────────────┐   ┌──────────────────────────────┐    │   ┌─────────────────┐
+ │  │ Claude Code      ├──▶│ harness-logger               │    │   │ Copilot API     │
+ │  │ (terminal)       │   │ 127.0.0.1:4545               │    │ ┌▶│ githubcopilot   │
+ │  └──────────────────┘   │                              │    │ │ └─────────────────┘
+ │   ANTHROPIC_BASE_URL    │  /copilot/* ─┐               │    │ │
+ │                         │  /claude/*  ─┴▶ Adapters     │    │ │ ┌─────────────────┐
+ │                         │                  │           │    │ ├▶│ Anthropic API   │
+ │                         │                  ▼           │    │ │ │ anthropic.com   │
+ │                         │   Trim rules ─▶ Proxy ◀──────┼────┼─┘ └─────────────────┘
+ │                         │   (optional)     │  forwards,│    │     answers stream
+ │                         │                  │  streams  │    │     back through
+ │                         │                  ▼  back     │    │     the proxy
+ │                         │   Parsers ─▶ Secret scan     │    │
+ │                         │                  │           │    │
+ │                         │                  ▼           │    │
+ │                         │   Store (SQLite) ─▶ Analysis │    │
+ │                         │                  │  Advisor  │    │
+ │                         │                  ▼           │    │
+ │                         │   JSON API + live events     │    │
+ │                         └──────────────┬───────────────┘    │
+ │                                        │ dashboard          │
+ │  ┌──────────────────┐                  │                    │
+ │  │ Your browser     │◀─────────────────┘                    │
+ │  └──────────────────┘                                       │
+ │                                                             │
+ │  ~/.harness-logger/  logs.sqlite · prefs.json · state.json  │
+ └─────────────────────────────────────────────────────────────┘
+```
+
+Only the forwarded model request leaves your machine, and it goes to the destination it was already going to. The logger listens on `127.0.0.1` only.
+
+### A request's path
+
+```
+ Harness              harness-logger                                Model API
+    │                       │                                           │
+    │ 1. POST /copilot/...  │                                           │
+    │──────────────────────▶│ 2. pick the adapter by path prefix,       │
+    │                       │    classify the call (your turn,          │
+    │                       │    agent step or background call)         │
+    │                       │                                           │
+    │                       │ 3. trim rules on? read the body, apply    │
+    │                       │    them, keep the original for Compare    │
+    │                       │    (on any error, send the original)      │
+    │                       │                                           │
+    │                       │ 4. forward with the same headers and body │
+    │                       │──────────────────────────────────────────▶│
+    │                       │                                           │
+    │                       │ 5. the answer streams back                │
+    │ 6. each chunk is      │◀──────────────────────────────────────────│
+    │    passed on as it    │    and is copied to the dashboard's       │
+    │    arrives            │    live view                              │
+    │◀──────────────────────│                                           │
+    │                       │ 7. when the answer ends: parse request    │
+    │                       │    and answer, count tokens, scan for     │
+    │                       │    secrets, redact auth headers, save     │
+    │                       │    to SQLite, notify open dashboards      │
+```
+
+The harness never waits for the logger's bookkeeping: chunks are passed on as they arrive, and parsing and saving happen after the answer is complete. If the logger can't parse something, the request still goes through and is logged raw.
+
+### Components
+
+| Part | Source | What it does |
+| --- | --- | --- |
+| CLI | `src/cli.ts`, `src/commands.ts` | Checks the Node version, runs commands, starts and stops the server, prints status. |
+| Harness connectors | `src/vscode.ts`, `src/agenthost.ts` | Writes and restores the Copilot setting in each VS Code user `settings.json`, with a backup. On macOS, sets the Chat agent's environment with `launchctl`. |
+| Adapters | `src/adapters/` | One per harness: where to forward, which headers matter, how to tell your turns from agent steps and background calls. |
+| Proxy | `src/proxy.ts` | Forwards requests, streams answers back, applies trim rules, declines WebSocket upgrades so Copilot sends the full context over HTTP. |
+| Parsers | `src/parsers/` | Read OpenAI Chat Completions, OpenAI Responses and Anthropic Messages, streamed or not. Split the context into system prompt, tools, attached files, earlier turns, tool results and your message. |
+| Secret scanner | `src/secrets.ts`, `src/redact.ts` | Finds credentials in what was sent and masks them; strips auth headers before anything is stored. |
+| Store | `src/store.ts` | SQLite through Node's built-in `node:sqlite`: one row per request, plus de-duplicated system prompts and tool definitions for the Tools and Prompts pages. Applies the clean-up settings. |
+| Analysis | `src/usage.ts`, `src/catalog.ts`, `src/advisor.ts`, `src/search.ts` | Usage stats, tool and prompt history, the Advisor's findings, scoped search. |
+| Trim rules | `src/trim.ts` | Removes unused tools, shortens old tool output, drops repeated files, in a way that keeps the prompt cache working. |
+| Server | `src/server.ts`, `src/live.ts` | The JSON API, live events (Server-Sent Events) for the dashboard, and the dashboard files. |
+| Dashboard | `ui/` | Plain JavaScript, no framework. Built with DOM calls only, so logged content is never interpreted as HTML. |
+
+### Storage
+
+Everything lives in `~/.harness-logger/` (or the folder in `HARNESS_LOGGER_HOME`):
+
+| File | Holds |
+| --- | --- |
+| `logs.sqlite` | Every logged request: redacted headers, body, answer, parsed summary, token counts, secret findings. For trimmed requests, also the body the harness sent. |
+| `prefs.json` | Clean-up settings and trim rules. |
+| `state.json` | The running logger's port and process id, and what `start` changed, so `stop` and `restore` can undo it. |
+| `settings.backup.json` | A copy of your VS Code `settings.json` from before the first change (`settings.insiders.backup.json` for Insiders). |
+
+The replay token is never written here: it is held in memory only and is gone when the logger stops.
+
+### Package layout
+
+The npm package holds a minified, code-split build and nothing else. `dist/cli.js` is a tiny loader that checks your Node version and then loads the main chunk; `dist/ui/` holds the dashboard as one minified script and one stylesheet. There are no runtime dependencies to install.
+
+## Connecting each harness
+
 ### Copilot
 
 VS Code's built-in Copilot reads one setting from your **user** settings:
@@ -52,38 +171,79 @@ Claude Code reads `ANTHROPIC_BASE_URL`. `harness-logger claude` runs `claude` wi
 
 ## What you see
 
-- **Conversations** in the sidebar, grouped by their first message; each one lists every request Copilot made (agent loops make several per turn).
-- **Context bar**: how the input tokens split across system prompt, tool definitions, attached context (`<attachments>`, `<context>`, `<editorContext>`…), earlier turns, tool results and your message. It uses the real token count from the API's `usage` and splits it in proportion to text size.
-- **Context tab**: system prompt, every tool with its schema, every message with Copilot's tagged blocks folded, the response (text, reasoning, tool calls), and request settings.
-- **What changed**: what this request added or dropped compared with the previous one.
-- **Raw request / Raw response / Headers**: exactly what went over the wire. Auth tokens are redacted.
-- **Live answers**: while the model is writing, the request shows as *streaming* and its answer, reasoning and tool calls appear as they arrive.
-- **Turn timeline**: every model call made in answer to one message from you, as a waterfall. You can see how long each call waited for its first token, how long it wrote, which tools it asked for, and the gaps where your machine ran those tools.
-- **Context growth**: one stacked column per model call, showing how the context window fills up across a conversation and where the harness trimmed or summarised it.
-- **Usage page**: model calls, tokens sent and received per day, how much was served from cache, time to first token and tokens per second by model, and your Copilot premium-request quota over time. Filter by time range and harness.
-- **Secret scanner**: each request is checked for credentials (API keys, tokens, private keys, passwords in connection strings and `.env`-style files). Conversations that sent one get a warning, and the request lists what was found and where, masked. The values were still sent; the warning tells you what to rotate.
-- **Headers**: a summary of the request (your turn or background, client, editor, repository), your Copilot quota, and every header grouped and explained.
-- **Compare**: pick any two requests, from one conversation or two, and see them side by side: where the tokens went, and line diffs of the system prompt, tool definitions, messages, settings and the answer.
-- **Tools page**: every tool a harness offered the model, what its definition costs in tokens on each call, how often it was offered and actually called, and each version of its definition. Tools that cost tokens but are never called are flagged.
-- **Prompts page**: each distinct system prompt and tool set a harness sent in your turns, when it first and last appeared, and a diff against the previous version.
-- **Filters and scoped search**: filter calls by model, tool used, failures, secrets, replays and date, and search just one part of the request (your messages, attached context, tool results, earlier turns, system prompt, tool definitions or responses). Matches are highlighted, with Next and Previous.
-- **Copy as curl**: any request as a ready-to-run command. The token becomes `$COPILOT_TOKEN` or `$ANTHROPIC_API_KEY` for you to fill in.
-- **Replay**: send a request again, optionally with a different model or an edited body, and compare the new answer with the original. It uses the token from the harness's most recent request, which the logger keeps **in memory only** (never on disk) for this; it always asks first and uses your quota.
-- **Storage**: see how big the log is, delete a single conversation, and set automatic clean-up (keep 7/30/90 days or 1 year, and/or a size limit), on the Usage page.
-- **Advisor**: finds context that costs tokens without helping, and says how to change it in the tool itself. It checks for:
-  - tools that are offered but never (or almost never) called, grouped by MCP server
-  - large tool output that keeps being sent in later messages
-  - files attached again although they're already in the conversation
-  - files attached often but probably never used
-  - big or growing instruction files (`CLAUDE.md`, `copilot-instructions.md`)
-  - conversations near the context limit
-  - prompt-cache misses, and why they happened (idle gap, tools or system prompt changed)
+**One request**
 
-  Each finding shows tokens per request and in total, the requests where it happens, and concrete fixes (for example the tools picker in Copilot Chat, or `claude --disallowedTools`). The request view shows the same notes for a single request. The Advisor only reads your log: it never changes what is sent.
-- Background calls (title generation, summaries, model lists) are hidden by default; tick **Background calls** to see them.
-- Search across everything, filter by harness, pause capture, export a conversation as JSON or Markdown.
+- **Conversations** in the sidebar, grouped by their first message; each one lists every request the harness made (agent loops make several per turn).
+- **Context bar**: how the input tokens split across system prompt, tool definitions, attached context (`<attachments>`, `<context>`, `<editorContext>`…), earlier turns, tool results and your message. It uses the real token count from the API's `usage` and splits it in proportion to text size.
+- **Context tab**: system prompt, every tool with its schema, every message with the harness's tagged blocks folded, the response (text, reasoning, tool calls), and request settings.
+- **What changed**: what this request added or dropped compared with the previous one.
+- **Raw request / Raw response / Headers**: exactly what went over the wire, with auth tokens redacted. Headers come with a summary (your turn or background, client, editor, repository), your Copilot quota, and an explanation of each header.
+- **Live answers**: while the model is writing, the request shows as *streaming* and its answer, reasoning and tool calls appear as they arrive.
+
+**One conversation**
+
+- **Turn timeline**: every model call made in answer to one message from you, as a waterfall: time to first token, writing time, tools asked for, and the gaps where your machine ran those tools.
+- **Context growth**: one stacked column per model call, showing how the context window fills up and where the harness trimmed or summarised it.
+
+**Everything**
+
+- **Usage page**: model calls, tokens sent and received per day, how much was served from cache, time to first token and tokens per second by model, and your Copilot premium-request quota over time.
+- **Tools page**: every tool a harness offered the model, what its definition costs on each call, how often it was offered and actually called, and each version of its definition.
+- **Prompts page**: each distinct system prompt and tool set, when it first and last appeared, and a diff against the previous version.
+- **Compare**: any two requests side by side: where the tokens went, and line diffs of the system prompt, tools, messages, settings and the answer.
+- **Secret scanner**: each request is checked for credentials (API keys, tokens, private keys, passwords in connection strings and `.env`-style files). Conversations that sent one get a warning listing what was found and where, masked. The values were still sent; the warning tells you what to rotate.
+- **Filters and scoped search**: filter by model, tool used, failures, secrets, replays and date, and search just one part of the request (your messages, attached context, tool results, earlier turns, system prompt, tools or responses), with highlighted matches.
+
+**Actions**
+
+- **Copy as curl**: any request as a ready-to-run command. The token becomes `$COPILOT_TOKEN` or `$ANTHROPIC_API_KEY` for you to fill in.
+- **Replay**: send a request again, optionally with a different model or an edited body, and compare the answers. It uses the token from the harness's most recent request, held **in memory only**; it always asks first and uses your quota.
+- **Storage**: see how big the log is, delete a conversation, and set automatic clean-up (keep 7/30/90 days or 1 year, and/or a size limit) on the Usage page.
+- Background calls (title generation, summaries, model lists) are hidden by default; tick **Background** to see them. You can also pause capture, and export one conversation or everything as JSON or Markdown.
 
 Keys: `j`/`k` next/previous request, `J`/`K` next/previous conversation, `/` search.
+
+## Advisor and trim rules
+
+```
+ Logged requests ──▶ Advisor (read-only) ──▶ findings, and how to fix
+                                             each one in the tool itself
+                                                     │
+                                                     │ "Make a trim rule"
+                                                     ▼
+ New request ──▶ trim rule ── Off ──────────────────────▶ sent unchanged
+                            ├─ Dry run ─▶ measure only ─▶ sent unchanged
+                            └─ On ──────▶ leave out,    ─▶ sent trimmed
+                                          keep original
+                                          for Compare
+```
+
+The **Advisor** finds context that costs tokens without helping, and says how to change it in the tool itself:
+
+- tools that are offered but never (or almost never) called, grouped by MCP server
+- large tool output that keeps being sent in later messages
+- files attached again although they're already in the conversation
+- files attached often but probably never used
+- big or growing instruction files (`CLAUDE.md`, `copilot-instructions.md`)
+- conversations near the context limit
+- prompt-cache misses, and why they happened (idle gap, tools or system prompt changed)
+
+Each finding shows tokens per request and in total, the requests where it happens, and concrete fixes (for example the tools picker in Copilot Chat, or `claude --disallowedTools`). The request view shows the same notes for a single request. The Advisor only reads your log.
+
+**Trim rules (optional)** let the logger leave out what the Advisor found, before the request reaches the model. Make one from a finding with one click:
+
+- **Leave out tools**: tools you never use.
+- **Shorten old tool output**: output from earlier turns, replaced by a one-line note.
+- **Leave out repeated files**: a file attached again with the same content.
+
+New rules start in **dry run**, which changes nothing and only shows what would have been left out. They are built to be safe:
+
+- A tool the conversation already used, or that the request asks for, is never removed.
+- Each conversation keeps the same removals, and old output is shortened in blocks of 4 turns, so the prompt cache keeps working.
+- If anything goes wrong, the original request is sent. Replays are never trimmed.
+- Requests that were changed get a "trimmed" badge. You can compare them with what the harness sent, which the log keeps.
+- **Test on a request…** replays a real request with the rule applied, so you can compare the answers first. This uses your quota.
+- The **Trim rules on** button in the top bar switches all rules off at once, and so does `harness-logger start --no-trim`.
 
 ## Commands
 
@@ -98,9 +258,18 @@ Keys: `j`/`k` next/previous request, `J`/`K` next/previous conversation, `/` sea
 | `harness-logger clear` | Delete all logs |
 | `harness-logger claude [args]` | Run Claude Code with its requests going through the logger |
 
-`start` options: `--port <n>` (default 4545), `--no-open`, `--no-vscode` (print the setting instead of changing it), `--upstream <url>` (force the real Copilot API base URL), `--claude-upstream <url>` (where Claude Code requests go; default `https://api.anthropic.com`).
+`start` options:
 
-## If Copilot Chat stops working
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--port <n>` | `4545` | Port for the proxy and the dashboard |
+| `--no-open` | | Don't open the browser |
+| `--no-vscode` | | Print the VS Code setting instead of changing it |
+| `--upstream <url>` | detected | Force the real Copilot API base URL |
+| `--claude-upstream <url>` | `https://api.anthropic.com` | Where Claude Code requests go |
+| `--no-trim` | | Turn all trim rules off for this run |
+
+### If Copilot Chat stops working
 
 If the logger was killed without cleaning up (for example, the machine crashed), Copilot still points at it and its requests fail. Run:
 
@@ -114,9 +283,8 @@ or delete the `github.copilot.advanced.debug.overrideCapiUrl` line from your VS 
 
 - Listens on `127.0.0.1` only; the dashboard refuses requests addressed to any other host name.
 - `Authorization`, cookies and API-key headers are redacted before anything is written. For replays, the newest token of each harness is held in memory while the logger runs and is gone when it stops.
-- Changes from the dashboard (replay, delete, settings) are only accepted as JSON requests from the dashboard's own origin, so other web pages can't trigger them.
-- Clean-up settings live in `~/.harness-logger/prefs.json`.
-- Logs live in `~/.harness-logger/logs.sqlite` (override with `HARNESS_LOGGER_HOME`). Nothing is sent anywhere except the request's own destination.
+- Changes from the dashboard (replay, delete, settings, trim rules) are only accepted as JSON requests from the dashboard's own origin, so other web pages can't trigger them.
+- Nothing is sent anywhere except the request's own destination. There is no telemetry.
 - Logs contain your prompts and code. `harness-logger clear` deletes them.
 
 ## Limits
@@ -135,14 +303,20 @@ or delete the `github.copilot.advanced.debug.overrideCapiUrl` line from your VS 
 
 ```bash
 npm install
-npm test        # builds, then runs end-to-end tests against a mock API
-npm run dev     # build and start without opening a browser
+npm test        # type-checks and builds, bundles, then runs the tests
+npm run dev     # readable build in build/, started without opening a browser
+npm run bundle  # the published build in dist/
 ```
 
-To check the package before publishing, `npm pack` builds a tarball you can try on another machine with `npx ./harness-logger-<version>.tgz`. `npm publish` runs the build and tests first.
+There are two builds:
+
+- `build/` is plain `tsc` output, readable, used by `npm run dev` and the tests.
+- `dist/` is what gets published: `scripts/bundle.mjs` uses esbuild to bundle and minify the server into a small loader plus a code chunk, and the dashboard into one minified script and stylesheet. No source maps are shipped.
+
+`npm pack` and `npm publish` always rebuild `dist/` first, and `npm publish` runs the tests. Try a package on another machine with `npx ./harness-logger-<version>.tgz`.
 
 Adding a harness means adding an adapter in `src/adapters/` (upstream URL, metadata headers, request kinds). The parsers already handle OpenAI Chat Completions, OpenAI Responses and Anthropic Messages.
 
 ## License
 
-MIT
+MIT. The published build includes [jsonc-parser](https://github.com/microsoft/node-jsonc-parser) (MIT, Copyright Microsoft).

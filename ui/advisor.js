@@ -2,6 +2,7 @@
 
 import { h, fmtTok, fmtNum } from "./dom.js";
 import { pageHead, loadJson, kpi } from "./catalog.js";
+import { trimApi, trimPanel, makeRuleButton } from "./trim.js";
 
 const PERIODS = [
   [7, "7 days"],
@@ -13,18 +14,22 @@ const SEVERITY = { high: "High", medium: "Medium", low: "Low", info: "Info" };
 let period = 30;
 const openFindings = new Set();
 
-export async function renderAdvisor(root, { harnesses, harness, onHarness, onOpenRequest, onCompare }) {
+export async function renderAdvisor(root, opts) {
+  const { harnesses, harness, onHarness, onOpenRequest, onCompare, requestGroups } = opts;
   const content = h("div", {}, h("div", { class: "muted" }, "Looking through your requests…"));
   const periodSel = h(
     "select",
-    { "aria-label": "Period", onchange: (e) => { period = Number(e.target.value); renderAdvisor(root, { harnesses, harness, onHarness, onOpenRequest, onCompare }); } },
+    { "aria-label": "Period", onchange: (e) => { period = Number(e.target.value); renderAdvisor(root, opts); } },
     PERIODS.map(([v, label]) => h("option", { value: v, selected: v === period }, label))
   );
   root.replaceChildren(h("div", { class: "usage advisor" }, pageHead("Advisor", harnesses, harness, onHarness, periodSel), content));
   const a = await loadJson(`/api/advice?harness=${encodeURIComponent(harness)}&days=${period}`, content);
   if (!a) return;
+  const t = await trimApi.state(harness).catch(() => ({ enabled: true, rules: [], stats: {} }));
+  const onChanged = () => renderAdvisor(root, opts);
+  const panel = trimPanel(t, harness, { onChanged, onCompare, requestGroups });
   if (!a.requests) {
-    content.replaceChildren(h("div", { class: "notice" }, "No chat requests from this harness in this period yet. Use it for a while and come back."));
+    content.replaceChildren(h("div", { class: "notice" }, "No chat requests from this harness in this period yet. Use it for a while and come back."), panel);
     return;
   }
 
@@ -40,17 +45,18 @@ export async function renderAdvisor(root, { harnesses, harness, onHarness, onOpe
   const intro = h(
     "p",
     { class: "muted advisor-intro" },
-    "Estimates from what was logged (about 4 characters per token). The Advisor only reads your log; it never changes what is sent. Each finding says how to change it in the tool itself."
+    "Estimates from what was logged (about 4 characters per token). Findings only read your log, and each one says how to change it in the tool itself. Nothing sent to the model changes unless you turn a trim rule on."
   );
 
   if (!a.findings.length) {
-    content.replaceChildren(kpis, h("div", { class: "notice ok" }, "Nothing worth changing in this period. The context looks lean."));
+    content.replaceChildren(kpis, h("div", { class: "notice ok" }, "Nothing worth changing in this period. The context looks lean."), panel);
     return;
   }
-  content.replaceChildren(kpis, intro, h("div", { class: "findings" }, a.findings.map((f) => findingCard(f, { onOpenRequest, onCompare }))));
+  const ruleButton = (f) => makeRuleButton(f, harness, t.rules, onChanged);
+  content.replaceChildren(kpis, panel, intro, h("div", { class: "findings" }, a.findings.map((f) => findingCard(f, { onOpenRequest, onCompare, ruleButton }))));
 }
 
-function findingCard(f, { onOpenRequest, onCompare }) {
+function findingCard(f, { onOpenRequest, onCompare, ruleButton }) {
   const card = h("details", { class: `finding sev-${f.severity}`, open: openFindings.has(f.id) });
   card.addEventListener("toggle", () => (card.open ? openFindings.add(f.id) : openFindings.delete(f.id)));
   const numbers = [
@@ -70,6 +76,7 @@ function findingCard(f, { onOpenRequest, onCompare }) {
       { class: "finding-body" },
       h("p", {}, f.summary, f.mostlyCached ? h("span", { class: "muted" }, " Mostly read from the prompt cache, so these tokens cost less than full price, but they still take up the context window.") : null),
       h("div", { class: "finding-fix" }, h("div", { class: "glance-label" }, "How to change it"), h("ol", {}, f.fix.map((step) => h("li", {}, fixStep(step))))),
+      ruleButton(f) ? h("div", { class: "finding-rule" }, h("span", { class: "muted" }, "Or let the logger leave it out for you: "), ruleButton(f)) : null,
       f.items.length ? itemsTable(f, { onOpenRequest, onCompare }) : null
     )
   );

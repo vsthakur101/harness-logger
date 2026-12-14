@@ -12,17 +12,18 @@ process.env.HARNESS_LOGGER_HOME = tmp;
 const settingsFile = path.join(tmp, "settings.json");
 process.env.HARNESS_LOGGER_VSCODE_SETTINGS = settingsFile;
 
-const { Store } = await import("../dist/store.js");
-const { createServer } = await import("../dist/server.js");
-const { createCopilotAdapter } = await import("../dist/adapters/copilot.js");
-const { createClaudeAdapter } = await import("../dist/adapters/claude.js");
-const { scanExchange } = await import("../dist/secrets.js");
-const { connectVSCode, disconnectVSCode, COPILOT_CAPI_KEY } = await import("../dist/vscode.js");
+const { Store } = await import("../build/store.js");
+const { createServer } = await import("../build/server.js");
+const { createCopilotAdapter } = await import("../build/adapters/copilot.js");
+const { createClaudeAdapter } = await import("../build/adapters/claude.js");
+const { scanExchange } = await import("../build/secrets.js");
+const { connectVSCode, disconnectVSCode, COPILOT_CAPI_KEY } = await import("../build/vscode.js");
 
 const sse = (events) => events.map((e) => (e.event ? `event: ${e.event}\n` : "") + `data: ${typeof e === "string" ? e : JSON.stringify(e.data ?? e)}\n\n`).join("");
 
 let upstream, upstreamUrl, app, base, store;
 const seenAuth = [];
+const seenBodies = [];
 
 before(async () => {
   upstream = http.createServer((req, res) => {
@@ -30,6 +31,7 @@ before(async () => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
+      seenBodies.push({ url: req.url, body, length: req.headers["content-length"] });
       if (req.url === "/models") {
         res.writeHead(200, { "content-type": "application/json" });
         return res.end(JSON.stringify({ data: [{ id: "gpt-test" }] }));
@@ -494,8 +496,8 @@ test("deletes one conversation, and retention removes old requests", async () =>
 });
 
 test("advisor finds unused tools, resent output, repeated files and cache misses", async () => {
-  const { parseExchange } = await import("../dist/parsers/index.js");
-  const { advise, requestHints } = await import("../dist/advisor.js");
+  const { parseExchange } = await import("../build/parsers/index.js");
+  const { advise, requestHints } = await import("../build/advisor.js");
   const s = new Store(path.join(tmp, "advisor.sqlite"));
   const tool = (name, words) => ({ type: "function", function: { name, description: `${name} `.repeat(words), parameters: { type: "object" } } });
   const tools = [tool("read_file", 20), tool("mcp_github_create_issue", 200), tool("mcp_github_list_prs", 150)];
@@ -546,4 +548,115 @@ test("advisor finds unused tools, resent output, repeated files and cache misses
   assert.equal((await fetch(`${base}/api/advice?harness=nope`)).status, 400);
   const one = await (await fetch(`${base}/api/requests/${store.list().find((x) => x.kind === "chat").id}`)).json();
   assert.ok(Array.isArray(one.hints));
+});
+
+// ---------- trim rules ----------
+
+const tdef = (name, words = 50) => ({ type: "function", function: { name, description: `${name} `.repeat(words), parameters: { type: "object" } } });
+
+test("trim: removes listed tools but never one the conversation used", async () => {
+  const { trimRequest } = await import("../build/trim.js");
+  const rule = { id: "r1", harness: "copilot", kind: "removeTools", mode: "on", createdAt: 0, tools: ["mcp_x_a", "mcp_x_b"] };
+  const body = { model: "m", tools: [tdef("read_file"), tdef("mcp_x_a"), tdef("mcp_x_b")], messages: [{ role: "user", content: "<userRequest>Hi</userRequest>" }, { role: "assistant", content: null, tool_calls: [{ id: "c", type: "function", function: { name: "mcp_x_b", arguments: "{}" } }] }, { role: "tool", tool_call_id: "c", content: "ok" }] };
+  const decisions = { removed: new Map() };
+  const out = trimRequest("copilot", "/chat/completions", JSON.stringify(body), [rule], decisions);
+  assert.ok(out.changed);
+  assert.deepEqual(JSON.parse(out.body).tools.map((t) => t.function.name), ["read_file", "mcp_x_b"]);
+  assert.deepEqual(out.info.applied.map((c) => c.what), ["mcp_x_a"]);
+  assert.ok(out.info.saved > 0);
+  const again = trimRequest("copilot", "/chat/completions", JSON.stringify(body), [rule], decisions);
+  assert.equal(again.body, out.body, "the same request is trimmed the same way");
+  assert.equal(trimRequest("claude", "/chat/completions", JSON.stringify(body), [rule]), undefined, "rules only apply to their harness");
+  const dry = trimRequest("copilot", "/chat/completions", JSON.stringify(body), [{ ...rule, mode: "dry" }]);
+  assert.equal(dry.changed, false);
+  assert.equal(dry.body, JSON.stringify(body), "dry run sends the original string");
+  assert.equal(dry.info.wouldSave, out.info.saved);
+});
+
+test("trim: old tool output is shortened in blocks of turns, keeping the cache prefix stable", async () => {
+  const { trimRequest } = await import("../build/trim.js");
+  const rule = { id: "r2", harness: "claude", kind: "shortenResults", mode: "on", createdAt: 0, olderThanTurns: 2, minTokens: 100 };
+  const big = "x".repeat(2000);
+  const convo = (turns) => {
+    const messages = [];
+    for (let t = 1; t <= turns; t++) {
+      messages.push({ role: "user", content: [{ type: "text", text: `Turn ${t}` }] });
+      messages.push({ role: "assistant", content: [{ type: "tool_use", id: `t${t}`, name: "Bash", input: {} }] });
+      messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: `t${t}`, content: big, cache_control: { type: "ephemeral" } }] });
+    }
+    return JSON.stringify({ model: "claude-x", tools: [{ name: "Bash", input_schema: {} }], messages });
+  };
+  assert.equal(trimRequest("claude", "/v1/messages", convo(5), [rule]).changed, false, "turns 5 - 2 = 3: below the first block of 4");
+  const six = JSON.parse(trimRequest("claude", "/v1/messages", convo(6), [rule]).body);
+  const shortened = six.messages.filter((m) => m.content[0]?.type === "tool_result" && m.content[0].content.startsWith("[Output of Bash shortened"));
+  assert.equal(shortened.length, 4, "turns 1 to 4 are shortened");
+  assert.deepEqual(six.messages[2].content[0].cache_control, { type: "ephemeral" }, "cache markers are kept");
+  const seven = JSON.parse(trimRequest("claude", "/v1/messages", convo(7), [rule]).body);
+  assert.deepEqual(seven.messages.slice(0, six.messages.length), six.messages, "one turn later the start of the request is identical");
+});
+
+test("trim: a file attached again is replaced by a note", async () => {
+  const { trimRequest } = await import("../build/trim.js");
+  const rule = { id: "r3", harness: "copilot", kind: "dropDuplicates", mode: "on", createdAt: 0 };
+  const file = `<attachments><attachment filePath="/src/a.ts">${"const a = 1;\n".repeat(40)}</attachment></attachments>`;
+  const body = { model: "m", messages: [{ role: "user", content: `${file}<userRequest>One</userRequest>` }, { role: "assistant", content: "ok" }, { role: "user", content: `${file}<userRequest>Two</userRequest>` }] };
+  const out = trimRequest("copilot", "/chat/completions", JSON.stringify(body), [rule]);
+  const msgs = JSON.parse(out.body).messages;
+  assert.ok(msgs[0].content.includes("const a = 1;"), "the first copy stays");
+  assert.match(msgs[2].content, /filePath="\/src\/a\.ts">\[Same content as attached earlier/);
+  assert.deepEqual(out.info.applied.map((c) => c.what), ["/src/a.ts"]);
+});
+
+test("trim rules through the proxy: dry run, on, original view, switch, replays and fail-open", async () => {
+  const post = (p, b, method = "POST") => fetch(`${base}${p}`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+  assert.equal((await post("/api/trim/rules", { harness: "copilot", kind: "nope" })).status, 400);
+  assert.equal((await post("/api/trim/rules", { harness: "copilot", kind: "removeTools", tools: [] })).status, 400);
+  assert.equal((await fetch(`${base}/api/trim/rules`, { method: "POST", headers: { "content-type": "application/json", origin: "https://evil.example" }, body: "{}" })).status, 403);
+  const rule = await (await post("/api/trim/rules", { harness: "copilot", kind: "removeTools", tools: ["mcp_big_tool"] })).json();
+  assert.equal(rule.mode, "dry", "new rules start in dry run");
+
+  const raw = JSON.stringify({ model: "gpt-test", stream: true, tools: [tdef("read_file"), tdef("mcp_big_tool", 300)], messages: [{ role: "user", content: `<userRequest>Trim me ${Math.random()}</userRequest>` }] });
+  const sendChat = async (body = raw) => {
+    const n = seenBodies.length;
+    await (await fetch(`${base}/copilot/chat/completions`, { method: "POST", headers: copilotHeaders({ "x-interaction-id": `trim-${Math.random()}` }), body })).text();
+    await settle();
+    return { got: seenBodies[n], rec: store.get(store.list()[0].id) };
+  };
+
+  let { got, rec } = await sendChat();
+  assert.equal(got.body, raw, "dry run forwards the request byte for byte");
+  assert.ok(rec.trim.wouldSave > 0 && !rec.trim.saved && !rec.origBody);
+
+  await post(`/api/trim/rules/${rule.id}`, { mode: "on" }, "PUT");
+  ({ got, rec } = await sendChat());
+  assert.deepEqual(JSON.parse(got.body).tools.map((t) => t.function.name), ["read_file"]);
+  assert.equal(Number(got.length), Buffer.byteLength(got.body), "content-length matches the trimmed body");
+  assert.equal(rec.reqBody, got.body, "the log shows what the model received");
+  assert.equal(rec.origBody, raw);
+  assert.ok(rec.trim.saved > 0);
+  assert.ok(store.list()[0].trim.rules[rule.id].saved > 0, "summaries carry per-rule totals");
+  const orig = await (await fetch(`${base}/api/requests/${rec.id}~orig`)).json();
+  assert.deepEqual(orig.parsed.tools.map((t) => t.name), ["read_file", "mcp_big_tool"]);
+  const st = await (await fetch(`${base}/api/trim?harness=copilot`)).json();
+  assert.ok(st.stats[rule.id].requests >= 1);
+
+  // Replays send exactly what they're given, rules or not.
+  const rep = await (await post("/api/replay", { id: rec.id, body: raw })).json();
+  await settle();
+  assert.equal(seenBodies.at(-1).body, raw);
+  assert.equal(store.get(rep.id).trim, undefined);
+
+  // Fail-open: a body the rules can't read goes through unchanged.
+  ({ got } = await sendChat("{not json"));
+  assert.equal(got.body, "{not json");
+
+  await post("/api/trim/enabled", { enabled: false });
+  ({ got } = await sendChat());
+  assert.equal(got.body, raw, "the switch turns every rule off");
+  await post("/api/trim/enabled", { enabled: true });
+
+  const del = await fetch(`${base}/api/trim/rules/${rule.id}`, { method: "DELETE" });
+  assert.equal(del.status, 200);
+  ({ got } = await sendChat());
+  assert.equal(got.body, raw);
 });
